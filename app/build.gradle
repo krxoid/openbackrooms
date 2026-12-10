@@ -10,6 +10,8 @@ def lwjglVersion = '3.4.3'
 def lwjglNatives = 'natives-linux'
 
 dependencies {
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.12.2'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher' 
     implementation platform("org.lwjgl:lwjgl-bom:$lwjglVersion")
 
     implementation 'org.lwjgl:lwjgl'
@@ -20,6 +22,7 @@ dependencies {
     runtimeOnly "org.lwjgl:lwjgl-glfw::$lwjglNatives"
 
     implementation 'org.joml:joml:1.10.8'
+
 }
 
 application {
@@ -30,4 +33,8 @@ java {
     toolchain {
         languageVersion = JavaLanguageVersion.of(21)
     }
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
 }

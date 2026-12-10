@@ -1,54 +1,80 @@
+
 package krxoid.memories.openbackrooms;
 
+import krxoid.memories.openbackrooms.renderer.VulkanContext;
 import org.lwjgl.glfw.GLFWErrorCallback;
 
 import static org.lwjgl.glfw.GLFW.*;
 import static org.lwjgl.glfw.GLFWVulkan.glfwVulkanSupported;
-import krxoid.memories.openbackrooms.renderer.VulkanContext;
 
-public class App {
+public final class App {
+
+    private App() {}
+
     public static void main(String[] args) {
         GLFWErrorCallback.createPrint(System.err).set();
+
         VulkanContext vulkan = new VulkanContext();
-        vulkan.initialize();
+        long window = 0;
+        boolean glfwInitialized = false;
 
-        if (!glfwInit()) {
-            throw new IllegalStateException("Failed to initialize GLFW");
-        }
+        try {
+            vulkan.initialize();
 
-        if (!glfwVulkanSupported()) {
-            throw new IllegalStateException("Vulkan is not supported");
-        }
+            if (!glfwInit()) {
+                throw new IllegalStateException(
+                        "Failed to initialize GLFW"
+                );
+            }
 
-        glfwDefaultWindowHints();
-        glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-        glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
+            glfwInitialized = true;
 
-        long window = glfwCreateWindow(
-                1280,
-                720,
-                "OpenBackrooms",
-                0,
-                0
-        );
+            if (!glfwVulkanSupported()) {
+                throw new IllegalStateException(
+                        "GLFW reports that Vulkan is unavailable"
+                );
+            }
 
-        if (window == 0) {
-            throw new IllegalStateException("Failed to create window");
-        }
+            glfwDefaultWindowHints();
+            glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+            glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
 
-        System.out.println("OpenBackrooms initialized.");
-        System.out.println("Vulkan loader available.");
+            window = glfwCreateWindow(
+                    1280,
+                    720,
+                    "OpenBackrooms",
+                    0,
+                    0
+            );
 
-        while (!glfwWindowShouldClose(window)) {
-            glfwPollEvents();
-        }
+            if (window == 0) {
+                throw new IllegalStateException(
+                        "Failed to create GLFW window"
+                );
+            }
 
-        glfwDestroyWindow(window);
-        vulkan.close();
-        glfwTerminate();
-        GLFWErrorCallback callback = glfwSetErrorCallback(null);
-        if (callback != null) {
-            callback.free();
+            System.out.println("OpenBackrooms initialized.");
+            System.out.println("Vulkan loader available.");
+
+            while (!glfwWindowShouldClose(window)) {
+                glfwPollEvents();
+            }
+
+        } finally {
+            if (window != 0) {
+                glfwDestroyWindow(window);
+            }
+
+            if (glfwInitialized) {
+                glfwTerminate();
+            }
+
+            vulkan.close();
+
+            GLFWErrorCallback callback = glfwSetErrorCallback(null);
+            if (callback != null) {
+                callback.free();
+            }
         }
     }
 }
