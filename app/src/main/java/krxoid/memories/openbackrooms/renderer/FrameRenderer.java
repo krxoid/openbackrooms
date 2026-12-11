@@ -3,6 +3,7 @@ package krxoid.memories.openbackrooms.renderer;
 
 import krxoid.memories.openbackrooms.world.geometry.Mesh;
 import org.joml.Matrix4f;
+import org.joml.Vector3f;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.*;
@@ -21,11 +22,12 @@ public final class FrameRenderer implements AutoCloseable {
 
     private static final int FRAMES_IN_FLIGHT = 2;
     private static final int VERTEX_STRIDE = 32;
-    private static final int PUSH_CONSTANT_SIZE = 64;
+    private static final int PUSH_CONSTANT_SIZE = 128;
 
     private final VulkanDevice device;
     private final Swapchain swapchain;
     private final Mesh roomGeometry;
+    private final Camera camera;
 
     private GpuMesh roomMesh;
 
@@ -54,11 +56,13 @@ public final class FrameRenderer implements AutoCloseable {
     public FrameRenderer(
             VulkanDevice device,
             Swapchain swapchain,
-            Mesh roomGeometry
+            Mesh roomGeometry,
+            Camera camera
     ) {
         this.device = device;
         this.swapchain = swapchain;
         this.roomGeometry = roomGeometry;
+        this.camera = camera;
     }
 
     public void initialize() {
@@ -464,9 +468,9 @@ public final class FrameRenderer implements AutoCloseable {
                 VkPipelineDepthStencilStateCreateInfo depthState =
                         VkPipelineDepthStencilStateCreateInfo.calloc(stack)
                                 .sType$Default()
-                                .depthTestEnable(false)
-                                .depthWriteEnable(false)
-                                .depthCompareOp(VK_COMPARE_OP_ALWAYS)
+                                .depthTestEnable(true)
+                                .depthWriteEnable(true)
+                                .depthCompareOp(VK_COMPARE_OP_LESS)
                                 .depthBoundsTestEnable(false)
                                 .stencilTestEnable(false);
 
@@ -498,7 +502,10 @@ public final class FrameRenderer implements AutoCloseable {
 
                 VkPushConstantRange.Buffer pushConstants =
                         VkPushConstantRange.calloc(1, stack)
-                                .stageFlags(VK_SHADER_STAGE_VERTEX_BIT)
+                                .stageFlags(
+                                        VK_SHADER_STAGE_VERTEX_BIT |
+                                                VK_SHADER_STAGE_FRAGMENT_BIT
+                                )
                                 .offset(0)
                                 .size(PUSH_CONSTANT_SIZE);
 
@@ -822,9 +829,9 @@ public final class FrameRenderer implements AutoCloseable {
                 VkClearValue.calloc(2, stack);
 
         clearValues.get(0).color()
-                .float32(0, 0.0f)
-                .float32(1, 1.0f)
-                .float32(2, 0.0f)
+                .float32(0, 0.12f)
+                .float32(1, 0.105f)
+                .float32(2, 0.075f)
                 .float32(3, 1.0f);
 
         clearValues.get(1).depthStencil()
@@ -895,11 +902,7 @@ public final class FrameRenderer implements AutoCloseable {
                 VK_INDEX_TYPE_UINT32
         );
 
-        Matrix4f view = new Matrix4f().lookAt(
-                0.0f, 1.65f, 4.5f,
-                0.0f, 1.65f, 0.0f,
-                0.0f, 1.0f, 0.0f
-        );
+        Matrix4f view = camera.viewMatrix();
 
         Matrix4f projection = new Matrix4f().perspective(
                 (float) Math.toRadians(70.0),
@@ -911,18 +914,48 @@ public final class FrameRenderer implements AutoCloseable {
 
         projection.m11(-projection.m11());
 
-        Matrix4f viewProjection = projection.mul(view);
+        Matrix4f viewProjection = new Matrix4f(projection).mul(view);
 
         ByteBuffer pushConstants =
                 stack.malloc(PUSH_CONSTANT_SIZE);
 
-        viewProjection.get(pushConstants);
+// Camera matrix (64 bytes)
+        viewProjection.get(0, pushConstants);
+        pushConstants.position(64);
+
+// Direction toward the light (16 bytes)
+        pushConstants.putFloat(-0.4f);
+        pushConstants.putFloat(0.8f);
+        pushConstants.putFloat(0.3f);
+        pushConstants.putFloat(0.0f);
+
+// Light colour and intensity (16 bytes)
+        pushConstants.putFloat(1.0f);
+        pushConstants.putFloat(0.96f);
+        pushConstants.putFloat(0.88f);
+        pushConstants.putFloat(3.0f);
+
+// Camera position (16 bytes)
+        Vector3f cameraPosition = camera.position();
+
+        pushConstants.putFloat(cameraPosition.x);
+        pushConstants.putFloat(cameraPosition.y);
+        pushConstants.putFloat(cameraPosition.z);
+        pushConstants.putFloat(1.0f);
+
+// Material albedo and roughness (16 bytes)
+        pushConstants.putFloat(0.72f);
+        pushConstants.putFloat(0.65f);
+        pushConstants.putFloat(0.43f);
+        pushConstants.putFloat(0.82f);
+
         pushConstants.flip();
 
         vkCmdPushConstants(
                 commandBuffer,
                 pipelineLayout,
-                VK_SHADER_STAGE_VERTEX_BIT,
+                VK_SHADER_STAGE_VERTEX_BIT |
+                        VK_SHADER_STAGE_FRAGMENT_BIT,
                 0,
                 pushConstants
         );

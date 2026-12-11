@@ -9,6 +9,7 @@ import java.nio.IntBuffer;
 import java.util.ArrayList;
 import java.util.List;
 
+import static org.lwjgl.vulkan.KHRPipelineLibrary.VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME;
 import static org.lwjgl.vulkan.VK10.*;
 import static org.lwjgl.vulkan.VK11.*;
 import static org.lwjgl.vulkan.KHRSurface.*;
@@ -23,12 +24,10 @@ import static org.lwjgl.vulkan.KHRShaderFloatControls.*;
 public final class VulkanDevice implements AutoCloseable {
 
     private static final String[] RAY_TRACING_EXTENSIONS = {
-            VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME,
             VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
             VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
             VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
-            VK_KHR_SPIRV_1_4_EXTENSION_NAME,
-            VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME
+            VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME
     };
 
     private VkPhysicalDevice physicalDevice;
@@ -113,9 +112,6 @@ public final class VulkanDevice implements AutoCloseable {
 
             System.out.println("Compute queue family: " +
                     computeQueueFamily);
-
-            System.out.println("Hardware ray tracing: " +
-                    (rayTracingAvailable ? "AVAILABLE" : "UNAVAILABLE"));
 
             System.out.println("Software RT compute support: " +
                     (computeQueueFamily >= 0 ? "AVAILABLE" : "UNAVAILABLE"));
@@ -307,6 +303,9 @@ public final class VulkanDevice implements AutoCloseable {
                     supportsRayTracingFeatures(physicalDevice, stack);
         }
 
+        System.out.println("Hardware ray tracing: " +
+                (rayTracingAvailable ? "AVAILABLE" : "UNAVAILABLE"));
+
         if (rayTracingAvailable) {
             try {
                 createLogicalDevice(true);
@@ -314,7 +313,7 @@ public final class VulkanDevice implements AutoCloseable {
                 System.err.println(
                         "Hardware RT device creation failed; falling back to compute."
                 );
-                System.err.println(exception.getMessage());
+                exception.printStackTrace();
                 createLogicalDevice(false);
             }
         } else {
