@@ -86,4 +86,16 @@ public final class Camera {
     public Vector3f position() {
         return position;
     }
+
+    public Vector3f front() {
+        return new Vector3f(front);
+    }
+
+    public Vector3f right() {
+        return new Vector3f(right);
+    }
+
+    public Vector3f up() {
+        return new Vector3f(up);
+    }
 }

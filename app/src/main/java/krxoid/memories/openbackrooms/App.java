@@ -4,11 +4,12 @@ package krxoid.memories.openbackrooms;
 import krxoid.memories.openbackrooms.renderer.*;
 import krxoid.memories.openbackrooms.world.geometry.Mesh;
 import krxoid.memories.openbackrooms.world.geometry.RoomGeometry;
+
 import org.lwjgl.PointerBuffer;
+import org.lwjgl.glfw.GLFWCursorPosCallback;
 import org.lwjgl.glfw.GLFWErrorCallback;
 import org.lwjgl.system.MemoryStack;
 
-import java.nio.DoubleBuffer;
 import java.nio.IntBuffer;
 
 import static org.lwjgl.glfw.GLFW.*;
@@ -20,14 +21,27 @@ public final class App {
     private App() {}
 
     public static void main(String[] args) {
+        boolean rasterMode = false;
+
+        for (String arg : args) {
+            if ("--raster".equals(arg)) {
+                rasterMode = true;
+            } else {
+                throw new IllegalArgumentException(
+                        "Unknown argument: " + arg +
+                                "\nUsage: ./gradlew run [--args=\"--raster\"]"
+                );
+            }
+        }
+
         GLFWErrorCallback.createPrint(System.err).set();
 
         VulkanContext vulkan = new VulkanContext();
         VulkanDevice device = new VulkanDevice();
 
         Swapchain swapchain = null;
-        FrameRenderer renderer = null;
-        SoftwareRayTracer softwareRayTracer = null;
+        RasterRenderer renderer = null;
+        GLFWCursorPosCallback mouseCallback = null;
 
         long window = 0;
         boolean glfwInitialized = false;
@@ -36,13 +50,17 @@ public final class App {
 
         try {
             if (!glfwInit()) {
-                throw new IllegalStateException("Failed to initialize GLFW");
+                throw new IllegalStateException(
+                        "Failed to initialize GLFW"
+                );
             }
 
             glfwInitialized = true;
 
             if (!glfwVulkanSupported()) {
-                throw new IllegalStateException("Vulkan is unavailable");
+                throw new IllegalStateException(
+                        "Vulkan is unavailable"
+                );
             }
 
             glfwDefaultWindowHints();
@@ -50,22 +68,59 @@ public final class App {
             glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
 
             window = glfwCreateWindow(
-                    1280, 720,
+                    1280,
+                    720,
                     "OpenBackrooms",
-                    0, 0
+                    0,
+                    0
             );
 
+            if (window == 0) {
+                throw new IllegalStateException(
+                        "Failed to create window"
+                );
+            }
+
             Camera camera = new Camera();
+
+            double[] mouseDelta = {0.0, 0.0};
+            double[] lastMouseX = {0.0};
+            double[] lastMouseY = {0.0};
+
+            boolean[] firstMouse = {true};
+            boolean[] cursorCaptured = {true};
+
+            mouseCallback = GLFWCursorPosCallback.create(
+                    (handle, x, y) -> {
+                        if (!cursorCaptured[0]) {
+                            lastMouseX[0] = x;
+                            lastMouseY[0] = y;
+                            firstMouse[0] = true;
+                            return;
+                        }
+
+                        if (firstMouse[0]) {
+                            lastMouseX[0] = x;
+                            lastMouseY[0] = y;
+                            firstMouse[0] = false;
+                            return;
+                        }
+
+                        mouseDelta[0] += x - lastMouseX[0];
+                        mouseDelta[1] += y - lastMouseY[0];
+
+                        lastMouseX[0] = x;
+                        lastMouseY[0] = y;
+                    }
+            );
+
+            glfwSetCursorPosCallback(window, mouseCallback);
 
             glfwSetInputMode(
                     window,
                     GLFW_CURSOR,
                     GLFW_CURSOR_DISABLED
             );
-
-            if (window == 0) {
-                throw new IllegalStateException("Failed to create window");
-            }
 
             PointerBuffer extensions =
                     glfwGetRequiredInstanceExtensions();
@@ -80,37 +135,39 @@ public final class App {
             vulkan.createSurface(window);
             device.initialize(vulkan);
 
-            System.out.println("Running software ray tracing smoke test...");
+            if (!rasterMode && !device.rayTracingSupported()) {
+                throw new IllegalStateException(
+                        "Hardware ray tracing was requested, but this " +
+                                "Vulkan device does not support it. Use --raster " +
+                                "to run the raster renderer."
+                );
+            }
 
-            softwareRayTracer = new SoftwareRayTracer(device);
+            swapchain = new Swapchain(
+                    vulkan,
+                    device,
+                    window
+            );
 
-            var hit = softwareRayTracer.traceTestRay();
-
-            System.out.println("Software ray tracing result:");
-            System.out.println("  Hit: " + (hit.hit() == 1));
-            System.out.println("  Distance: " + hit.distance());
-            System.out.println("  Triangle: " + hit.triangleIndex());
-
-            softwareRayTracer.close();
-            softwareRayTracer = null;
-
-            swapchain = new Swapchain(vulkan, device, window);
             swapchain.initialize();
 
-            renderer = new FrameRenderer(
-                    device, swapchain, room, camera
+            renderer = new RasterRenderer(
+                    device,
+                    swapchain,
+                    room,
+                    camera,
+                    !rasterMode
             );
+
             renderer.initialize();
 
-            System.out.println("OpenBackrooms rendering.");
+            System.out.println(
+                    rasterMode
+                            ? "OpenBackrooms: Raster renderer"
+                            : "OpenBackrooms: Hardware ray-tracing renderer"
+            );
 
             double lastFrameTime = glfwGetTime();
-
-            double lastMouseX = 0.0;
-            double lastMouseY = 0.0;
-
-            boolean firstMouse = true;
-            boolean cursorCaptured = true;
 
             boolean escapeWasPressed = false;
             boolean leftMouseWasPressed = false;
@@ -118,7 +175,6 @@ public final class App {
             while (!glfwWindowShouldClose(window)) {
                 glfwPollEvents();
 
-                // Frame timing
                 double currentFrameTime = glfwGetTime();
 
                 float deltaTime = (float) Math.min(
@@ -128,34 +184,38 @@ public final class App {
 
                 lastFrameTime = currentFrameTime;
 
-// Escape toggles mouse capture
                 boolean escapePressed =
                         glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS;
 
                 if (escapePressed && !escapeWasPressed) {
-                    cursorCaptured = !cursorCaptured;
+                    cursorCaptured[0] = !cursorCaptured[0];
 
                     glfwSetInputMode(
                             window,
                             GLFW_CURSOR,
-                            cursorCaptured
+                            cursorCaptured[0]
                                     ? GLFW_CURSOR_DISABLED
                                     : GLFW_CURSOR_NORMAL
                     );
 
-                    firstMouse = true;
+                    firstMouse[0] = true;
+                    mouseDelta[0] = 0.0;
+                    mouseDelta[1] = 0.0;
                 }
 
                 escapeWasPressed = escapePressed;
 
-// Left click recaptures the cursor
                 boolean leftMousePressed =
-                        glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT)
-                                == GLFW_PRESS;
+                        glfwGetMouseButton(
+                                window,
+                                GLFW_MOUSE_BUTTON_LEFT
+                        ) == GLFW_PRESS;
 
-                if (leftMousePressed && !leftMouseWasPressed
-                        && !cursorCaptured) {
-                    cursorCaptured = true;
+                if (leftMousePressed &&
+                        !leftMouseWasPressed &&
+                        !cursorCaptured[0]) {
+
+                    cursorCaptured[0] = true;
 
                     glfwSetInputMode(
                             window,
@@ -163,39 +223,23 @@ public final class App {
                             GLFW_CURSOR_DISABLED
                     );
 
-                    firstMouse = true;
+                    firstMouse[0] = true;
+                    mouseDelta[0] = 0.0;
+                    mouseDelta[1] = 0.0;
                 }
 
                 leftMouseWasPressed = leftMousePressed;
 
-// Mouse look
-                if (cursorCaptured) {
-                    try (MemoryStack stack = MemoryStack.stackPush()) {
-                        DoubleBuffer mouseX = stack.mallocDouble(1);
-                        DoubleBuffer mouseY = stack.mallocDouble(1);
-
-                        glfwGetCursorPos(window, mouseX, mouseY);
-
-                        double x = mouseX.get(0);
-                        double y = mouseY.get(0);
-
-                        if (firstMouse) {
-                            lastMouseX = x;
-                            lastMouseY = y;
-                            firstMouse = false;
-                        }
-
-                        float deltaX = (float) (x - lastMouseX);
-                        float deltaY = (float) (y - lastMouseY);
-
-                        lastMouseX = x;
-                        lastMouseY = y;
-
-                        camera.rotate(deltaX, deltaY);
-                    }
+                if (cursorCaptured[0]) {
+                    camera.rotate(
+                            (float) mouseDelta[0],
+                            (float) mouseDelta[1]
+                    );
                 }
 
-// Keyboard movement
+                mouseDelta[0] = 0.0;
+                mouseDelta[1] = 0.0;
+
                 float forward = 0.0f;
                 float strafe = 0.0f;
                 float vertical = 0.0f;
@@ -218,7 +262,6 @@ public final class App {
                 if (glfwGetKey(window, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS)
                     vertical -= 1.0f;
 
-// Normalize diagonal movement
                 float movementLength = (float) Math.sqrt(
                         forward * forward +
                                 strafe * strafe +
@@ -245,13 +288,18 @@ public final class App {
                     IntBuffer width = stack.mallocInt(1);
                     IntBuffer height = stack.mallocInt(1);
 
-                    glfwGetFramebufferSize(window, width, height);
+                    glfwGetFramebufferSize(
+                            window,
+                            width,
+                            height
+                    );
 
                     framebufferWidth = width.get(0);
                     framebufferHeight = height.get(0);
                 }
 
-                if (framebufferWidth == 0 || framebufferHeight == 0) {
+                if (framebufferWidth == 0 ||
+                        framebufferHeight == 0) {
                     glfwWaitEvents();
                     continue;
                 }
@@ -264,13 +312,19 @@ public final class App {
                     vkDeviceWaitIdle(device.device());
 
                     renderer.close();
-                    swapchain.close();
+                    renderer = null;
 
+                    swapchain.close();
                     swapchain.initialize();
 
-                    renderer = new FrameRenderer(
-                            device, swapchain, room, camera
+                    renderer = new RasterRenderer(
+                            device,
+                            swapchain,
+                            room,
+                            camera,
+                            !rasterMode
                     );
+
                     renderer.initialize();
                 }
             }
@@ -278,10 +332,6 @@ public final class App {
             vkDeviceWaitIdle(device.device());
 
         } finally {
-            if (softwareRayTracer != null) {
-                softwareRayTracer.close();
-            }
-
             if (renderer != null) {
                 renderer.close();
             }
@@ -294,6 +344,12 @@ public final class App {
             vulkan.close();
 
             if (window != 0) {
+                glfwSetCursorPosCallback(window, null);
+
+                if (mouseCallback != null) {
+                    mouseCallback.free();
+                }
+
                 glfwDestroyWindow(window);
             }
 
@@ -301,7 +357,9 @@ public final class App {
                 glfwTerminate();
             }
 
-            GLFWErrorCallback callback = glfwSetErrorCallback(null);
+            GLFWErrorCallback callback =
+                    glfwSetErrorCallback(null);
+
             if (callback != null) {
                 callback.free();
             }

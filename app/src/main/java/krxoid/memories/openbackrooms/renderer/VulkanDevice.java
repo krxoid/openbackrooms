@@ -433,6 +433,33 @@ public final class VulkanDevice implements AutoCloseable {
         }
     }
 
+
+    public VkPhysicalDeviceRayTracingPipelinePropertiesKHR
+    rayTracingProperties(MemoryStack stack) {
+        if (!rayTracingSupported) {
+            throw new IllegalStateException(
+                    "Hardware ray tracing is not enabled"
+            );
+        }
+
+        VkPhysicalDeviceRayTracingPipelinePropertiesKHR properties =
+                VkPhysicalDeviceRayTracingPipelinePropertiesKHR
+                        .calloc(stack)
+                        .sType$Default();
+
+        VkPhysicalDeviceProperties2 properties2 =
+                VkPhysicalDeviceProperties2.calloc(stack)
+                        .sType$Default()
+                        .pNext(properties.address());
+
+        vkGetPhysicalDeviceProperties2(
+                physicalDevice,
+                properties2
+        );
+
+        return properties;
+    }
+
     private static void addUnique(List<Integer> families, int family) {
         if (!families.contains(family)) {
             families.add(family);

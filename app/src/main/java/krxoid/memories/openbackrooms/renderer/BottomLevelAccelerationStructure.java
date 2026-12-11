@@ -13,7 +13,7 @@ import static org.lwjgl.vulkan.VK11.*;
 import static org.lwjgl.vulkan.VK12.*;
 import static org.lwjgl.vulkan.KHRAccelerationStructure.*;
 
-public final class AccelerationStructure implements AutoCloseable {
+public final class BottomLevelAccelerationStructure implements AutoCloseable {
 
     private final VulkanDevice device;
     private final GpuMesh mesh;
@@ -23,14 +23,17 @@ public final class AccelerationStructure implements AutoCloseable {
     private long accelerationStructureMemory;
     private long accelerationStructureAddress;
 
-    public AccelerationStructure(VulkanDevice device, GpuMesh mesh) {
+    public BottomLevelAccelerationStructure(VulkanDevice device, GpuMesh mesh) {
         this.device = device;
         this.mesh = mesh;
     }
 
+
     public void build() {
-        if (accelerationStructure != VK_NULL_HANDLE) {
-            throw new IllegalStateException("BLAS already built");
+        if (accelerationStructure != VK_NULL_HANDLE ||
+                accelerationStructureBuffer != VK_NULL_HANDLE ||
+                accelerationStructureMemory != VK_NULL_HANDLE) {
+            throw new IllegalStateException("BLAS already built or partially initialized");
         }
 
         if (!device.rayTracingSupported()) {
@@ -45,135 +48,142 @@ public final class AccelerationStructure implements AutoCloseable {
             throw new IllegalArgumentException("Invalid triangle index count");
         }
 
-        try (MemoryStack stack = MemoryStack.stackPush()) {
-            VkAccelerationStructureGeometryTrianglesDataKHR triangles =
-                    VkAccelerationStructureGeometryTrianglesDataKHR.calloc(stack)
-                            .sType$Default()
-                            .vertexFormat(VK_FORMAT_R32G32B32_SFLOAT)
-                            .vertexStride(32)
-                            .maxVertex(mesh.vertexCount() - 1)
-                            .indexType(VK_INDEX_TYPE_UINT32);
+        try {
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                VkAccelerationStructureGeometryTrianglesDataKHR triangles =
+                        VkAccelerationStructureGeometryTrianglesDataKHR.calloc(stack)
+                                .sType$Default()
+                                .vertexFormat(VK_FORMAT_R32G32B32_SFLOAT)
+                                .vertexStride(32)
+                                .maxVertex(mesh.vertexCount() - 1)
+                                .indexType(VK_INDEX_TYPE_UINT32);
 
-            triangles.vertexData().deviceAddress(mesh.vertexAddress());
-            triangles.indexData().deviceAddress(mesh.indexAddress());
+                triangles.vertexData().deviceAddress(mesh.vertexAddress());
+                triangles.indexData().deviceAddress(mesh.indexAddress());
 
-            VkAccelerationStructureGeometryKHR.Buffer geometry =
-                    VkAccelerationStructureGeometryKHR.calloc(1, stack);
+                VkAccelerationStructureGeometryKHR.Buffer geometry =
+                        VkAccelerationStructureGeometryKHR.calloc(1, stack);
 
-            geometry.get(0)
-                    .sType$Default()
-                    .geometryType(VK_GEOMETRY_TYPE_TRIANGLES_KHR)
-                    .flags(VK_GEOMETRY_OPAQUE_BIT_KHR)
-                    .geometry()
-                    .triangles(triangles);
+                geometry.get(0)
+                        .sType$Default()
+                        .geometryType(VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+                        .flags(VK_GEOMETRY_OPAQUE_BIT_KHR)
+                        .geometry()
+                        .triangles(triangles);
 
-            IntBuffer primitiveCounts =
-                    stack.ints(mesh.indexCount() / 3);
+                IntBuffer primitiveCounts =
+                        stack.ints(mesh.indexCount() / 3);
 
-            VkAccelerationStructureBuildGeometryInfoKHR.Buffer buildInfos =
-                    VkAccelerationStructureBuildGeometryInfoKHR.calloc(1, stack);
+                VkAccelerationStructureBuildGeometryInfoKHR.Buffer buildInfos =
+                        VkAccelerationStructureBuildGeometryInfoKHR.calloc(1, stack);
 
-            VkAccelerationStructureBuildGeometryInfoKHR buildInfo =
-                    buildInfos.get(0);
-
-            buildInfo
-                    .sType$Default()
-                    .type(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
-                    .flags(VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR)
-                    .mode(VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR)
-                    .pGeometries(geometry);
-
-            VkAccelerationStructureBuildSizesInfoKHR sizes =
-                    VkAccelerationStructureBuildSizesInfoKHR.calloc(stack)
-                            .sType$Default();
-
-            vkGetAccelerationStructureBuildSizesKHR(
-                    device.device(),
-                    VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
-                    buildInfo,
-                    primitiveCounts,
-                    sizes
-            );
-
-            createStorage(sizes.accelerationStructureSize());
-
-            VkAccelerationStructureCreateInfoKHR createInfo =
-                    VkAccelerationStructureCreateInfoKHR.calloc(stack)
-                            .sType$Default()
-                            .buffer(accelerationStructureBuffer)
-                            .size(sizes.accelerationStructureSize())
-                            .type(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR);
-
-            LongBuffer pointer = stack.mallocLong(1);
-
-            check(
-                    vkCreateAccelerationStructureKHR(
-                            device.device(),
-                            createInfo,
-                            null,
-                            pointer
-                    ),
-                    "Creating BLAS"
-            );
-
-            accelerationStructure = pointer.get(0);
-
-            long alignment = getScratchAlignment();
-            long scratchSize = Math.addExact(
-                    sizes.buildScratchSize(),
-                    alignment - 1
-            );
-
-            BufferAllocation scratch = createBuffer(
-                    scratchSize,
-                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
-            );
-
-            try {
-                long scratchAddress = getBufferAddress(scratch.buffer());
-                long alignedScratchAddress = alignUp(scratchAddress, alignment);
+                VkAccelerationStructureBuildGeometryInfoKHR buildInfo =
+                        buildInfos.get(0);
 
                 buildInfo
-                        .dstAccelerationStructure(accelerationStructure)
-                        .scratchData()
-                        .deviceAddress(alignedScratchAddress);
+                        .sType$Default()
+                        .type(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
+                        .flags(VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR)
+                        .mode(VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR)
+                        .geometryCount(1)
+                        .pGeometries(geometry);
 
-                VkAccelerationStructureBuildRangeInfoKHR.Buffer range =
-                        VkAccelerationStructureBuildRangeInfoKHR.calloc(1, stack);
+                VkAccelerationStructureBuildSizesInfoKHR sizes =
+                        VkAccelerationStructureBuildSizesInfoKHR.calloc(stack)
+                                .sType$Default();
 
-                range.get(0)
-                        .primitiveCount(mesh.indexCount() / 3)
-                        .primitiveOffset(0)
-                        .firstVertex(0)
-                        .transformOffset(0);
+                vkGetAccelerationStructureBuildSizesKHR(
+                        device.device(),
+                        VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                        buildInfo,
+                        primitiveCounts,
+                        sizes
+                );
 
-                recordBuild(buildInfos, range, stack);
+                createStorage(sizes.accelerationStructureSize());
 
-            } finally {
-                destroyBuffer(scratch);
+                VkAccelerationStructureCreateInfoKHR createInfo =
+                        VkAccelerationStructureCreateInfoKHR.calloc(stack)
+                                .sType$Default()
+                                .buffer(accelerationStructureBuffer)
+                                .size(sizes.accelerationStructureSize())
+                                .type(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR);
+
+                LongBuffer pointer = stack.mallocLong(1);
+
+                check(
+                        vkCreateAccelerationStructureKHR(
+                                device.device(),
+                                createInfo,
+                                null,
+                                pointer
+                        ),
+                        "Creating BLAS"
+                );
+
+                accelerationStructure = pointer.get(0);
+
+                long alignment = getScratchAlignment();
+                long scratchSize = Math.addExact(
+                        sizes.buildScratchSize(),
+                        alignment - 1
+                );
+
+                BufferAllocation scratch = createBuffer(
+                        scratchSize,
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+                );
+
+                try {
+                    long scratchAddress = getBufferAddress(scratch.buffer());
+                    long alignedScratchAddress = alignUp(scratchAddress, alignment);
+
+                    buildInfo
+                            .dstAccelerationStructure(accelerationStructure)
+                            .scratchData()
+                            .deviceAddress(alignedScratchAddress);
+
+                    VkAccelerationStructureBuildRangeInfoKHR.Buffer range =
+                            VkAccelerationStructureBuildRangeInfoKHR.calloc(1, stack);
+
+                    range.get(0)
+                            .primitiveCount(mesh.indexCount() / 3)
+                            .primitiveOffset(0)
+                            .firstVertex(0)
+                            .transformOffset(0);
+
+                    recordBuild(buildInfos, range, stack);
+
+                } finally {
+                    destroyBuffer(scratch);
+                }
+
+                VkAccelerationStructureDeviceAddressInfoKHR addressInfo =
+                        VkAccelerationStructureDeviceAddressInfoKHR.calloc(stack)
+                                .sType$Default()
+                                .accelerationStructure(accelerationStructure);
+
+                accelerationStructureAddress =
+                        vkGetAccelerationStructureDeviceAddressKHR(
+                                device.device(),
+                                addressInfo
+                        );
+
+                if (accelerationStructureAddress == 0) {
+                    throw new IllegalStateException("Invalid BLAS device address");
+                }
+
+                System.out.println("BLAS created.");
+                System.out.println("BLAS device address: " +
+                        Long.toUnsignedString(accelerationStructureAddress));
             }
-
-            VkAccelerationStructureDeviceAddressInfoKHR addressInfo =
-                    VkAccelerationStructureDeviceAddressInfoKHR.calloc(stack)
-                            .sType$Default()
-                            .accelerationStructure(accelerationStructure);
-
-            accelerationStructureAddress =
-                    vkGetAccelerationStructureDeviceAddressKHR(
-                            device.device(),
-                            addressInfo
-                    );
-
-            if (accelerationStructureAddress == 0) {
-                throw new IllegalStateException("Invalid BLAS device address");
-            }
-
-            System.out.println("BLAS created.");
-            System.out.println("BLAS device address: " +
-                    Long.toUnsignedString(accelerationStructureAddress));
+        } catch (RuntimeException exception) {
+            close();
+            throw exception;
         }
     }
+
 
     private void createStorage(long size) {
         BufferAllocation allocation = createBuffer(

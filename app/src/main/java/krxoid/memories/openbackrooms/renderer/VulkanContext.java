@@ -17,6 +17,9 @@ public final class VulkanContext implements AutoCloseable {
     private VkInstance instance;
     private long surface;
 
+    public static final String VALIDATION_LAYER =
+            "VK_LAYER_KHRONOS_validation";
+
     public void initialize(PointerBuffer requiredExtensions) {
         if (instance != null) {
             throw new IllegalStateException("Vulkan already initialized");
@@ -51,6 +54,12 @@ public final class VulkanContext implements AutoCloseable {
                             .sType$Default()
                             .pApplicationInfo(appInfo)
                             .ppEnabledExtensionNames(extensions);
+
+            PointerBuffer layers = stack.pointers(
+                    stack.UTF8("VK_LAYER_KHRONOS_validation")
+            );
+
+            createInfo.ppEnabledLayerNames(layers);
 
             PointerBuffer pointer = stack.mallocPointer(1);
 

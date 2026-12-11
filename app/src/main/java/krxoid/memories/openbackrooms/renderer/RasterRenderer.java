@@ -15,10 +15,9 @@ import java.util.List;
 
 import static org.lwjgl.util.shaderc.Shaderc.*;
 import static org.lwjgl.vulkan.VK10.*;
-import static org.lwjgl.vulkan.KHRSurface.*;
 import static org.lwjgl.vulkan.KHRSwapchain.*;
 
-public final class FrameRenderer implements AutoCloseable {
+public final class RasterRenderer implements Renderer {
 
     private static final int FRAMES_IN_FLIGHT = 2;
     private static final int VERTEX_STRIDE = 32;
@@ -28,6 +27,7 @@ public final class FrameRenderer implements AutoCloseable {
     private final Swapchain swapchain;
     private final Mesh roomGeometry;
     private final Camera camera;
+    private final boolean enableHardwareRayTracing;
 
     private GpuMesh roomMesh;
 
@@ -41,37 +41,73 @@ public final class FrameRenderer implements AutoCloseable {
     private long[] depthImages = new long[0];
     private long[] depthMemories = new long[0];
     private long[] depthViews = new long[0];
-
     private long[] framebuffers = new long[0];
+
     private VkCommandBuffer[] commandBuffers = new VkCommandBuffer[0];
+    private HardwareRayTracingPass hardwareRayTracingPass;
+    private RayTracingPresentationPass rayTracingPresentationPass;
 
     private final long[] imageAvailable = new long[FRAMES_IN_FLIGHT];
-    private final long[] renderFinished = new long[FRAMES_IN_FLIGHT];
     private final long[] inFlightFences = new long[FRAMES_IN_FLIGHT];
+
+    private long[] renderFinished;
 
     private long[] imagesInFlight = new long[0];
 
     private int currentFrame;
 
-    public FrameRenderer(
+    public RasterRenderer(
             VulkanDevice device,
             Swapchain swapchain,
             Mesh roomGeometry,
-            Camera camera
+            Camera camera,
+            boolean enableHardwareRayTracing
     ) {
         this.device = device;
         this.swapchain = swapchain;
         this.roomGeometry = roomGeometry;
         this.camera = camera;
+        this.enableHardwareRayTracing = enableHardwareRayTracing;
     }
 
     public void initialize() {
         roomMesh = new GpuMesh(device);
         roomMesh.upload(roomGeometry);
 
+        if (enableHardwareRayTracing) {
+            if (!device.rayTracingSupported()) {
+                throw new IllegalStateException(
+                        "Hardware ray tracing was requested, but the device " +
+                                "does not support the required Vulkan ray-tracing features."
+                );
+            }
+
+            hardwareRayTracingPass = new HardwareRayTracingPass(
+                    device,
+                    roomMesh,
+                    swapchain.width(),
+                    swapchain.height()
+            );
+
+            hardwareRayTracingPass.initialize();
+        }
+
         depthFormat = findDepthFormat();
 
         createRenderPass();
+
+        if (hardwareRayTracingPass != null) {
+            rayTracingPresentationPass = new RayTracingPresentationPass(
+                    device,
+                    renderPass,
+                    hardwareRayTracingPass,
+                    swapchain.width(),
+                    swapchain.height()
+            );
+
+            rayTracingPresentationPass.initialize();
+        }
+
         createDepthResources();
         createFramebuffers();
         createGraphicsPipeline();
@@ -662,6 +698,7 @@ public final class FrameRenderer implements AutoCloseable {
 
             LongBuffer pointer = stack.mallocLong(1);
 
+            // One acquire semaphore and fence per frame in flight.
             for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
                 check(
                         vkCreateSemaphore(
@@ -672,20 +709,25 @@ public final class FrameRenderer implements AutoCloseable {
                 imageAvailable[i] = pointer.get(0);
 
                 check(
-                        vkCreateSemaphore(
-                                device.device(), semaphoreInfo, null, pointer
-                        ),
-                        "Creating render-finished semaphore"
-                );
-                renderFinished[i] = pointer.get(0);
-
-                check(
                         vkCreateFence(
                                 device.device(), fenceInfo, null, pointer
                         ),
                         "Creating frame fence"
                 );
                 inFlightFences[i] = pointer.get(0);
+            }
+
+            // One presentation semaphore per swapchain image.
+            renderFinished = new long[swapchain.imageViews().size()];
+
+            for (int i = 0; i < renderFinished.length; i++) {
+                check(
+                        vkCreateSemaphore(
+                                device.device(), semaphoreInfo, null, pointer
+                        ),
+                        "Creating render-finished semaphore"
+                );
+                renderFinished[i] = pointer.get(0);
             }
         }
     }
@@ -756,18 +798,35 @@ public final class FrameRenderer implements AutoCloseable {
             VkSubmitInfo submitInfo =
                     VkSubmitInfo.calloc(stack)
                             .sType$Default()
+                            .waitSemaphoreCount(1)
                             .pWaitSemaphores(stack.longs(
                                     imageAvailable[currentFrame]
                             ))
                             .pWaitDstStageMask(stack.ints(
-                                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+                                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
                             ))
                             .pCommandBuffers(stack.pointers(
                                     commandBuffer.address()
                             ))
                             .pSignalSemaphores(stack.longs(
-                                    renderFinished[currentFrame]
+                                    renderFinished[index]
                             ));
+
+            System.out.println(
+                    "Submit wait count: " + submitInfo.waitSemaphoreCount()
+            );
+            System.out.println(
+                    "Submit wait semaphore: " +
+                            submitInfo.pWaitSemaphores().get(0)
+            );
+            System.out.println(
+                    "Expected acquire semaphore: " +
+                            imageAvailable[currentFrame]
+            );
+            System.out.println(
+                    "Submit wait stage: " +
+                            submitInfo.pWaitDstStageMask().get(0)
+            );
 
             check(
                     vkQueueSubmit(
@@ -781,9 +840,7 @@ public final class FrameRenderer implements AutoCloseable {
             VkPresentInfoKHR presentInfo =
                     VkPresentInfoKHR.calloc(stack)
                             .sType$Default()
-                            .pWaitSemaphores(stack.longs(
-                                    renderFinished[currentFrame]
-                            ))
+                            .pWaitSemaphores(stack.longs(renderFinished[index]))
                             .swapchainCount(1)
                             .pSwapchains(stack.longs(swapchain.handle()))
                             .pImageIndices(stack.ints(index));
@@ -811,6 +868,7 @@ public final class FrameRenderer implements AutoCloseable {
         }
     }
 
+
     private void recordCommandBuffer(
             VkCommandBuffer commandBuffer,
             int imageIndex,
@@ -824,6 +882,22 @@ public final class FrameRenderer implements AutoCloseable {
                 vkBeginCommandBuffer(commandBuffer, beginInfo),
                 "Beginning command buffer"
         );
+
+        // Generate the ray-traced image once per frame.
+        if (hardwareRayTracingPass != null) {
+            hardwareRayTracingPass.record(
+                    commandBuffer,
+                    currentFrame,
+                    camera,
+                    stack
+            );
+
+            hardwareRayTracingPass.prepareForSampling(
+                    commandBuffer,
+                    currentFrame,
+                    stack
+            );
+        }
 
         VkClearValue.Buffer clearValues =
                 VkClearValue.calloc(2, stack);
@@ -882,92 +956,97 @@ public final class FrameRenderer implements AutoCloseable {
         vkCmdSetViewport(commandBuffer, 0, viewport);
         vkCmdSetScissor(commandBuffer, 0, scissor);
 
-        vkCmdBindPipeline(
-                commandBuffer,
-                VK_PIPELINE_BIND_POINT_GRAPHICS,
-                graphicsPipeline
-        );
+        if (rayTracingPresentationPass != null) {
+            // Hardware RT gameplay path.
+            rayTracingPresentationPass.record(
+                    commandBuffer,
+                    currentFrame,
+                    stack
+            );
+        } else {
+            // Rasterization fallback / inspection path.
+            vkCmdBindPipeline(
+                    commandBuffer,
+                    VK_PIPELINE_BIND_POINT_GRAPHICS,
+                    graphicsPipeline
+            );
 
-        vkCmdBindVertexBuffers(
-                commandBuffer,
-                0,
-                stack.longs(roomMesh.vertexBuffer()),
-                stack.longs(0)
-        );
+            vkCmdBindVertexBuffers(
+                    commandBuffer,
+                    0,
+                    stack.longs(roomMesh.vertexBuffer()),
+                    stack.longs(0)
+            );
 
-        vkCmdBindIndexBuffer(
-                commandBuffer,
-                roomMesh.indexBuffer(),
-                0,
-                VK_INDEX_TYPE_UINT32
-        );
+            vkCmdBindIndexBuffer(
+                    commandBuffer,
+                    roomMesh.indexBuffer(),
+                    0,
+                    VK_INDEX_TYPE_UINT32
+            );
 
-        Matrix4f view = camera.viewMatrix();
+            Matrix4f view = camera.viewMatrix();
 
-        Matrix4f projection = new Matrix4f().perspective(
-                (float) Math.toRadians(70.0),
-                (float) swapchain.width() / swapchain.height(),
-                0.1f,
-                100.0f,
-                true
-        );
+            Matrix4f projection = new Matrix4f().perspective(
+                    (float) Math.toRadians(70.0),
+                    (float) swapchain.width() / swapchain.height(),
+                    0.1f,
+                    100.0f,
+                    true
+            );
 
-        projection.m11(-projection.m11());
+            projection.m11(-projection.m11());
 
-        Matrix4f viewProjection = new Matrix4f(projection).mul(view);
+            Matrix4f viewProjection = new Matrix4f(projection).mul(view);
 
-        ByteBuffer pushConstants =
-                stack.malloc(PUSH_CONSTANT_SIZE);
+            ByteBuffer pushConstants =
+                    stack.malloc(PUSH_CONSTANT_SIZE);
 
-// Camera matrix (64 bytes)
-        viewProjection.get(0, pushConstants);
-        pushConstants.position(64);
+            viewProjection.get(0, pushConstants);
+            pushConstants.position(64);
 
-// Direction toward the light (16 bytes)
-        pushConstants.putFloat(-0.4f);
-        pushConstants.putFloat(0.8f);
-        pushConstants.putFloat(0.3f);
-        pushConstants.putFloat(0.0f);
+            pushConstants.putFloat(-0.4f);
+            pushConstants.putFloat(0.8f);
+            pushConstants.putFloat(0.3f);
+            pushConstants.putFloat(0.0f);
 
-// Light colour and intensity (16 bytes)
-        pushConstants.putFloat(1.0f);
-        pushConstants.putFloat(0.96f);
-        pushConstants.putFloat(0.88f);
-        pushConstants.putFloat(3.0f);
+            pushConstants.putFloat(1.0f);
+            pushConstants.putFloat(0.96f);
+            pushConstants.putFloat(0.88f);
+            pushConstants.putFloat(3.0f);
 
-// Camera position (16 bytes)
-        Vector3f cameraPosition = camera.position();
+            Vector3f cameraPosition = camera.position();
 
-        pushConstants.putFloat(cameraPosition.x);
-        pushConstants.putFloat(cameraPosition.y);
-        pushConstants.putFloat(cameraPosition.z);
-        pushConstants.putFloat(1.0f);
+            pushConstants.putFloat(cameraPosition.x);
+            pushConstants.putFloat(cameraPosition.y);
+            pushConstants.putFloat(cameraPosition.z);
+            pushConstants.putFloat(1.0f);
 
-// Material albedo and roughness (16 bytes)
-        pushConstants.putFloat(0.72f);
-        pushConstants.putFloat(0.65f);
-        pushConstants.putFloat(0.43f);
-        pushConstants.putFloat(0.82f);
+            pushConstants.putFloat(0.72f);
+            pushConstants.putFloat(0.65f);
+            pushConstants.putFloat(0.43f);
+            pushConstants.putFloat(0.82f);
 
-        pushConstants.flip();
+            pushConstants.flip();
 
-        vkCmdPushConstants(
-                commandBuffer,
-                pipelineLayout,
-                VK_SHADER_STAGE_VERTEX_BIT |
-                        VK_SHADER_STAGE_FRAGMENT_BIT,
-                0,
-                pushConstants
-        );
+            vkCmdPushConstants(
+                    commandBuffer,
+                    pipelineLayout,
+                    VK_SHADER_STAGE_VERTEX_BIT |
+                            VK_SHADER_STAGE_FRAGMENT_BIT,
+                    0,
+                    pushConstants
+            );
 
-        vkCmdDrawIndexed(
-                commandBuffer,
-                roomMesh.indexCount(),
-                1,
-                0,
-                0,
-                0
-        );
+            vkCmdDrawIndexed(
+                    commandBuffer,
+                    roomMesh.indexCount(),
+                    1,
+                    0,
+                    0,
+                    0
+            );
+        }
 
         vkCmdEndRenderPass(commandBuffer);
 
@@ -976,6 +1055,7 @@ public final class FrameRenderer implements AutoCloseable {
                 "Ending command buffer"
         );
     }
+
 
     private static void check(int result, String operation) {
         if (result != VK_SUCCESS) {
@@ -993,6 +1073,16 @@ public final class FrameRenderer implements AutoCloseable {
 
         vkDeviceWaitIdle(device.device());
 
+        if (rayTracingPresentationPass != null) {
+            rayTracingPresentationPass.close();
+            rayTracingPresentationPass = null;
+        }
+
+        if (hardwareRayTracingPass != null) {
+            hardwareRayTracingPass.close();
+            hardwareRayTracingPass = null;
+        }
+
         for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
             if (imageAvailable[i] != VK_NULL_HANDLE) {
                 vkDestroySemaphore(
@@ -1001,18 +1091,20 @@ public final class FrameRenderer implements AutoCloseable {
                 imageAvailable[i] = VK_NULL_HANDLE;
             }
 
-            if (renderFinished[i] != VK_NULL_HANDLE) {
-                vkDestroySemaphore(
-                        device.device(), renderFinished[i], null
-                );
-                renderFinished[i] = VK_NULL_HANDLE;
-            }
-
             if (inFlightFences[i] != VK_NULL_HANDLE) {
                 vkDestroyFence(
                         device.device(), inFlightFences[i], null
                 );
                 inFlightFences[i] = VK_NULL_HANDLE;
+            }
+        }
+
+        for (int i = 0; i < renderFinished.length; i++) {
+            if (renderFinished[i] != VK_NULL_HANDLE) {
+                vkDestroySemaphore(
+                        device.device(), renderFinished[i], null
+                );
+                renderFinished[i] = VK_NULL_HANDLE;
             }
         }
 
