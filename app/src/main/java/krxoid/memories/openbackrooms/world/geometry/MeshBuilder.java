@@ -52,4 +52,8 @@ public final class MeshBuilder {
             );
         }
     }
+
+    public int vertexCount() {
+        return vertices.size();
+    }
 }

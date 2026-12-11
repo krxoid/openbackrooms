@@ -1,3 +1,4 @@
+
 plugins {
     id 'application'
 }
@@ -7,22 +8,39 @@ repositories {
 }
 
 def lwjglVersion = '3.4.3'
-def lwjglNatives = 'natives-linux'
+
+def os = System.getProperty('os.name').toLowerCase(Locale.ROOT)
+def arch = System.getProperty('os.arch').toLowerCase(Locale.ROOT)
+def arm64 = arch == 'aarch64' || arch == 'arm64'
+
+def lwjglNatives
+
+if (os.contains('win')) {
+    lwjglNatives = arm64 ? 'natives-windows-arm64' : 'natives-windows'
+} else if (os.contains('mac') || os.contains('darwin')) {
+    lwjglNatives = arm64 ? 'natives-macos-arm64' : 'natives-macos'
+} else if (os.contains('linux')) {
+    lwjglNatives = arm64 ? 'natives-linux-arm64' : 'natives-linux'
+} else {
+    throw new GradleException("Unsupported operating system: ${os}")
+}
 
 dependencies {
     testImplementation 'org.junit.jupiter:junit-jupiter:5.12.2'
-    testRuntimeOnly 'org.junit.platform:junit-platform-launcher' 
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+
     implementation platform("org.lwjgl:lwjgl-bom:$lwjglVersion")
 
     implementation 'org.lwjgl:lwjgl'
     implementation 'org.lwjgl:lwjgl-glfw'
     implementation 'org.lwjgl:lwjgl-vulkan'
+    implementation 'org.lwjgl:lwjgl-shaderc'
 
     runtimeOnly "org.lwjgl:lwjgl::$lwjglNatives"
     runtimeOnly "org.lwjgl:lwjgl-glfw::$lwjglNatives"
+    runtimeOnly "org.lwjgl:lwjgl-shaderc::$lwjglNatives"
 
     implementation 'org.joml:joml:1.10.8'
-
 }
 
 application {
@@ -37,4 +55,9 @@ java {
 
 tasks.named('test') {
     useJUnitPlatform()
+    jvmArgs '-Dorg.lwjgl.system.stackSize=256'
+}
+
+tasks.named('run') {
+    jvmArgs '-Dorg.lwjgl.system.stackSize=256'
 }

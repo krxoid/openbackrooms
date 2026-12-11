@@ -5,51 +5,56 @@ import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.*;
 
-import java.nio.IntBuffer;
-import java.util.Set;
+import java.nio.LongBuffer;
 
+import static org.lwjgl.glfw.GLFWVulkan.glfwCreateWindowSurface;
+import static org.lwjgl.vulkan.KHRSurface.vkDestroySurfaceKHR;
 import static org.lwjgl.vulkan.VK10.*;
 import static org.lwjgl.vulkan.VK12.VK_API_VERSION_1_2;
 
 public final class VulkanContext implements AutoCloseable {
 
     private VkInstance instance;
+    private long surface;
 
-    private static final Set<String> RAY_TRACING_EXTENSIONS = Set.of(
-            "VK_KHR_acceleration_structure",
-            "VK_KHR_ray_tracing_pipeline",
-            "VK_KHR_deferred_host_operations",
-            "VK_KHR_buffer_device_address",
-            "VK_KHR_spirv_1_4",
-            "VK_KHR_shader_float_controls"
-    );
+    public void initialize(PointerBuffer requiredExtensions) {
+        if (instance != null) {
+            throw new IllegalStateException("Vulkan already initialized");
+        }
 
-    public void initialize() {
-        createInstance();
-        enumerateDevices();
+        createInstance(requiredExtensions);
     }
 
-    private void createInstance() {
+    private void createInstance(PointerBuffer requiredExtensions) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkApplicationInfo appInfo = VkApplicationInfo.calloc(stack)
                     .sType$Default()
                     .pApplicationName(stack.UTF8("OpenBackrooms"))
                     .applicationVersion(VK_MAKE_VERSION(0, 1, 0))
-                    .pEngineName(stack.UTF8("OpenBackrooms Engine"))
+                    .pEngineName(stack.UTF8("OpenBackrooms"))
                     .engineVersion(VK_MAKE_VERSION(0, 1, 0))
                     .apiVersion(VK_API_VERSION_1_2);
 
-            VkInstanceCreateInfo createInfo = VkInstanceCreateInfo.calloc(stack)
-                    .sType$Default()
-                    .pApplicationInfo(appInfo);
+            PointerBuffer extensions =
+                    stack.mallocPointer(requiredExtensions.remaining());
 
-            PointerBuffer instancePointer = stack.mallocPointer(1);
+            for (int i = 0; i < requiredExtensions.remaining(); i++) {
+                extensions.put(requiredExtensions.get(
+                        requiredExtensions.position() + i
+                ));
+            }
 
-            int result = vkCreateInstance(
-                    createInfo,
-                    null,
-                    instancePointer
-            );
+            extensions.flip();
+
+            VkInstanceCreateInfo createInfo =
+                    VkInstanceCreateInfo.calloc(stack)
+                            .sType$Default()
+                            .pApplicationInfo(appInfo)
+                            .ppEnabledExtensionNames(extensions);
+
+            PointerBuffer pointer = stack.mallocPointer(1);
+
+            int result = vkCreateInstance(createInfo, null, pointer);
 
             if (result != VK_SUCCESS) {
                 throw new IllegalStateException(
@@ -57,124 +62,57 @@ public final class VulkanContext implements AutoCloseable {
                 );
             }
 
-            instance = new VkInstance(
-                    instancePointer.get(0),
-                    createInfo
-            );
+            instance = new VkInstance(pointer.get(0), createInfo);
         }
     }
 
-    private void enumerateDevices() {
+    public void createSurface(long window) {
+        if (instance == null) {
+            throw new IllegalStateException("Vulkan instance not initialized");
+        }
+
+        if (surface != VK_NULL_HANDLE) {
+            throw new IllegalStateException("Surface already exists");
+        }
+
         try (MemoryStack stack = MemoryStack.stackPush()) {
-            IntBuffer count = stack.mallocInt(1);
+            LongBuffer pointer = stack.mallocLong(1);
 
-            int result = vkEnumeratePhysicalDevices(
+            int result = glfwCreateWindowSurface(
                     instance,
-                    count,
-                    null
+                    window,
+                    null,
+                    pointer
             );
 
-            check(result, "Enumerating physical devices");
-
-            if (count.get(0) == 0) {
-                throw new IllegalStateException("No Vulkan GPUs found.");
-            }
-
-            PointerBuffer devices = stack.mallocPointer(count.get(0));
-
-            check(
-                    vkEnumeratePhysicalDevices(instance, count, devices),
-                    "Reading physical devices"
-            );
-
-            System.out.println("Found " + count.get(0) + " Vulkan device(s):");
-
-            for (int i = 0; i < count.get(0); i++) {
-                VkPhysicalDevice device = new VkPhysicalDevice(
-                        devices.get(i),
-                        instance
+            if (result != VK_SUCCESS) {
+                throw new IllegalStateException(
+                        "Failed to create Vulkan surface: " + result
                 );
-
-                VkPhysicalDeviceProperties properties =
-                        VkPhysicalDeviceProperties.malloc(stack);
-
-                vkGetPhysicalDeviceProperties(device, properties);
-
-                String name = properties.deviceNameString();
-
-                Set<String> extensions = getDeviceExtensions(device, stack);
-
-                boolean supportsRayTracing =
-                        extensions.containsAll(RAY_TRACING_EXTENSIONS);
-
-                System.out.println();
-                System.out.println("GPU: " + name);
-                System.out.println("Vulkan API: " +
-                        VK_VERSION_MAJOR(properties.apiVersion()) + "." +
-                        VK_VERSION_MINOR(properties.apiVersion()) + "." +
-                        VK_VERSION_PATCH(properties.apiVersion()));
-
-                System.out.println("Ray tracing extensions: " +
-                        (supportsRayTracing ? "AVAILABLE" : "INCOMPLETE"));
-
-                for (String extension : RAY_TRACING_EXTENSIONS) {
-                    System.out.println(
-                            "  " + extension + ": " +
-                                    (extensions.contains(extension) ? "YES" : "NO")
-                    );
-                }
             }
+
+            surface = pointer.get(0);
         }
     }
 
-    private Set<String> getDeviceExtensions(
-            VkPhysicalDevice device,
-            MemoryStack stack
-    ) {
-        IntBuffer count = stack.mallocInt(1);
-
-        check(
-                vkEnumerateDeviceExtensionProperties(
-                        device, (String) null, count, null
-                ),
-                "Enumerating device extensions"
-        );
-
-        Set<String> extensions = new java.util.HashSet<>();
-
-        try (VkExtensionProperties.Buffer properties =
-                     VkExtensionProperties.malloc(count.get(0))) {
-
-            check(
-                    vkEnumerateDeviceExtensionProperties(
-                            device, (String) null, count, properties
-                    ),
-                    "Reading device extensions"
-            );
-
-            for (int i = 0; i < properties.capacity(); i++) {
-                extensions.add(properties.get(i).extensionNameString());
-            }
-        }
-
-        return extensions;
+    public VkInstance instance() {
+        return instance;
     }
 
-    private static void check(int result, String operation) {
-        if (result != VK_SUCCESS) {
-            throw new IllegalStateException(
-                    operation + " failed with VkResult " + result
-            );
-        }
+    public long surface() {
+        return surface;
     }
 
     @Override
     public void close() {
         if (instance != null) {
+            if (surface != VK_NULL_HANDLE) {
+                vkDestroySurfaceKHR(instance, surface, null);
+                surface = VK_NULL_HANDLE;
+            }
+
             vkDestroyInstance(instance, null);
             instance = null;
         }
-
-        VK.destroy();
     }
 }
