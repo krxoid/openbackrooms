@@ -16,13 +16,19 @@ public final class HardwareRayTracingPass implements AutoCloseable {
     private static final int FRAMES_IN_FLIGHT = 2;
 
     private final VulkanDevice device;
-    private final GpuMesh roomMesh;
+    private final GeometryArena geometryArena;
+    private final GeometryAllocation roomAllocation;
     private final int width;
     private final int height;
 
     private BottomLevelAccelerationStructure roomBlas;
     private TopLevelAccelerationStructure roomTlas;
     private HardwareRayTracingPipeline pipeline;
+
+    private TextureArray albedoTextures;
+    private TextureArray normalTextures;
+    private TextureArray roughnessTextures;
+    private TextureArray metallicTextures;
 
     private RayTracingOutput[] outputs = new RayTracingOutput[0];
 
@@ -34,19 +40,25 @@ public final class HardwareRayTracingPass implements AutoCloseable {
 
     public HardwareRayTracingPass(
             VulkanDevice device,
-            GpuMesh roomMesh,
+            GeometryArena geometryArena,
+            GeometryAllocation roomAllocation,
             int width,
             int height
     ) {
         this.device = device;
-        this.roomMesh = roomMesh;
+        this.geometryArena = geometryArena;
+        this.roomAllocation = roomAllocation;
         this.width = width;
         this.height = height;
     }
 
     public void initialize() {
         try {
-            roomBlas = new BottomLevelAccelerationStructure(device, roomMesh);
+            roomBlas = new BottomLevelAccelerationStructure(
+                    device,
+                    geometryArena,
+                    roomAllocation
+            );
             roomBlas.build();
 
             roomTlas = new TopLevelAccelerationStructure(device, roomBlas);
@@ -55,6 +67,7 @@ public final class HardwareRayTracingPass implements AutoCloseable {
             pipeline = new HardwareRayTracingPipeline(device);
             pipeline.initialize();
 
+            createTextures();
             createOutputs();
             createDescriptors();
 
@@ -63,6 +76,32 @@ public final class HardwareRayTracingPass implements AutoCloseable {
             close();
             throw exception;
         }
+    }
+
+    private void createTextures() {
+        albedoTextures = new TextureArray(
+                device,
+                TextureArray.MapType.ALBEDO
+        );
+        albedoTextures.create();
+
+        normalTextures = new TextureArray(
+                device,
+                TextureArray.MapType.NORMAL
+        );
+        normalTextures.create();
+
+        roughnessTextures = new TextureArray(
+                device,
+                TextureArray.MapType.ROUGHNESS
+        );
+        roughnessTextures.create();
+
+        metallicTextures = new TextureArray(
+                device,
+                TextureArray.MapType.METALLIC
+        );
+        metallicTextures.create();
     }
 
     private void createOutputs() {
@@ -74,10 +113,25 @@ public final class HardwareRayTracingPass implements AutoCloseable {
         }
     }
 
+    private VkDescriptorImageInfo.Buffer createImageInfo(
+            TextureArray texture,
+            MemoryStack stack
+    ) {
+        VkDescriptorImageInfo.Buffer info =
+                VkDescriptorImageInfo.calloc(1, stack);
+
+        info.get(0)
+                .sampler(texture.sampler())
+                .imageView(texture.view())
+                .imageLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+        return info;
+    }
+
     private void createDescriptors() {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkDescriptorPoolSize.Buffer poolSizes =
-                    VkDescriptorPoolSize.calloc(3, stack);
+                    VkDescriptorPoolSize.calloc(4, stack);
 
             poolSizes.get(0)
                     .type(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
@@ -89,7 +143,11 @@ public final class HardwareRayTracingPass implements AutoCloseable {
 
             poolSizes.get(2)
                     .type(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-                    .descriptorCount(FRAMES_IN_FLIGHT * 2);
+                    .descriptorCount(FRAMES_IN_FLIGHT * 4);
+
+            poolSizes.get(3)
+                    .type(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                    .descriptorCount(FRAMES_IN_FLIGHT * 4);
 
             VkDescriptorPoolCreateInfo poolInfo =
                     VkDescriptorPoolCreateInfo.calloc(stack)
@@ -134,13 +192,28 @@ public final class HardwareRayTracingPass implements AutoCloseable {
             for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
                 descriptorSets[i] = sets.get(i);
 
-                VkDescriptorImageInfo.Buffer imageInfo =
+                // Binding 0: Output image.
+                VkDescriptorImageInfo.Buffer outputInfo =
                         VkDescriptorImageInfo.calloc(1, stack);
 
-                imageInfo.get(0)
+                outputInfo.get(0)
                         .imageView(outputs[i].view())
                         .imageLayout(VK_IMAGE_LAYOUT_GENERAL);
 
+                // Bindings 6-9: PBR texture arrays.
+                VkDescriptorImageInfo.Buffer albedoInfo =
+                        createImageInfo(albedoTextures, stack);
+
+                VkDescriptorImageInfo.Buffer normalInfo =
+                        createImageInfo(normalTextures, stack);
+
+                VkDescriptorImageInfo.Buffer roughnessInfo =
+                        createImageInfo(roughnessTextures, stack);
+
+                VkDescriptorImageInfo.Buffer metallicInfo =
+                        createImageInfo(metallicTextures, stack);
+
+                // Binding 1: TLAS.
                 VkWriteDescriptorSetAccelerationStructureKHR asInfo =
                         VkWriteDescriptorSetAccelerationStructureKHR
                                 .calloc(stack)
@@ -149,24 +222,44 @@ public final class HardwareRayTracingPass implements AutoCloseable {
                                         stack.longs(roomTlas.handle())
                                 );
 
+                // Binding 2: Vertices.
                 VkDescriptorBufferInfo.Buffer vertexInfo =
                         VkDescriptorBufferInfo.calloc(1, stack);
 
                 vertexInfo.get(0)
-                        .buffer(roomMesh.vertexBuffer())
+                        .buffer(geometryArena.vertexBuffer().buffer())
                         .offset(0)
                         .range(VK_WHOLE_SIZE);
 
+                // Binding 3: Indices.
                 VkDescriptorBufferInfo.Buffer indexInfo =
                         VkDescriptorBufferInfo.calloc(1, stack);
 
                 indexInfo.get(0)
-                        .buffer(roomMesh.indexBuffer())
+                        .buffer(geometryArena.indexBuffer().buffer())
+                        .offset(0)
+                        .range(VK_WHOLE_SIZE);
+
+                // Binding 4: Triangle material indices.
+                VkDescriptorBufferInfo.Buffer triangleMaterialInfo =
+                        VkDescriptorBufferInfo.calloc(1, stack);
+
+                triangleMaterialInfo.get(0)
+                        .buffer(geometryArena.triangleMaterialBuffer().buffer())
+                        .offset(0)
+                        .range(VK_WHOLE_SIZE);
+
+                // Binding 5: Material -> texture layer.
+                VkDescriptorBufferInfo.Buffer materialLayerInfo =
+                        VkDescriptorBufferInfo.calloc(1, stack);
+
+                materialLayerInfo.get(0)
+                        .buffer(geometryArena.materialLayerBuffer().buffer())
                         .offset(0)
                         .range(VK_WHOLE_SIZE);
 
                 VkWriteDescriptorSet.Buffer writes =
-                        VkWriteDescriptorSet.calloc(4, stack);
+                        VkWriteDescriptorSet.calloc(10, stack);
 
                 writes.get(0)
                         .sType$Default()
@@ -174,7 +267,7 @@ public final class HardwareRayTracingPass implements AutoCloseable {
                         .dstBinding(0)
                         .descriptorCount(1)
                         .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
-                        .pImageInfo(imageInfo);
+                        .pImageInfo(outputInfo);
 
                 writes.get(1)
                         .sType$Default()
@@ -182,9 +275,7 @@ public final class HardwareRayTracingPass implements AutoCloseable {
                         .dstSet(descriptorSets[i])
                         .dstBinding(1)
                         .descriptorCount(1)
-                        .descriptorType(
-                                VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
-                        );
+                        .descriptorType(VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR);
 
                 writes.get(2)
                         .sType$Default()
@@ -201,6 +292,54 @@ public final class HardwareRayTracingPass implements AutoCloseable {
                         .descriptorCount(1)
                         .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
                         .pBufferInfo(indexInfo);
+
+                writes.get(4)
+                        .sType$Default()
+                        .dstSet(descriptorSets[i])
+                        .dstBinding(4)
+                        .descriptorCount(1)
+                        .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                        .pBufferInfo(triangleMaterialInfo);
+
+                writes.get(5)
+                        .sType$Default()
+                        .dstSet(descriptorSets[i])
+                        .dstBinding(5)
+                        .descriptorCount(1)
+                        .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                        .pBufferInfo(materialLayerInfo);
+
+                writes.get(6)
+                        .sType$Default()
+                        .dstSet(descriptorSets[i])
+                        .dstBinding(6)
+                        .descriptorCount(1)
+                        .descriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                        .pImageInfo(albedoInfo);
+
+                writes.get(7)
+                        .sType$Default()
+                        .dstSet(descriptorSets[i])
+                        .dstBinding(7)
+                        .descriptorCount(1)
+                        .descriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                        .pImageInfo(normalInfo);
+
+                writes.get(8)
+                        .sType$Default()
+                        .dstSet(descriptorSets[i])
+                        .dstBinding(8)
+                        .descriptorCount(1)
+                        .descriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                        .pImageInfo(roughnessInfo);
+
+                writes.get(9)
+                        .sType$Default()
+                        .dstSet(descriptorSets[i])
+                        .dstBinding(9)
+                        .descriptorCount(1)
+                        .descriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                        .pImageInfo(metallicInfo);
 
                 vkUpdateDescriptorSets(device.device(), writes, null);
             }
@@ -347,7 +486,6 @@ public final class HardwareRayTracingPass implements AutoCloseable {
         outputInitialized[frame] = true;
     }
 
-
     public void prepareForSampling(
             VkCommandBuffer commandBuffer,
             int frame,
@@ -414,6 +552,26 @@ public final class HardwareRayTracingPass implements AutoCloseable {
         }
 
         descriptorSets = new long[0];
+
+        if (albedoTextures != null) {
+            albedoTextures.close();
+            albedoTextures = null;
+        }
+
+        if (normalTextures != null) {
+            normalTextures.close();
+            normalTextures = null;
+        }
+
+        if (roughnessTextures != null) {
+            roughnessTextures.close();
+            roughnessTextures = null;
+        }
+
+        if (metallicTextures != null) {
+            metallicTextures.close();
+            metallicTextures = null;
+        }
 
         for (RayTracingOutput output : outputs) {
             if (output != null) {

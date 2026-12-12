@@ -194,6 +194,9 @@ public final class RayTracingPresentationPass implements AutoCloseable {
     }
 
     private void createPipeline() {
+
+        long shadowMissModule = VK_NULL_HANDLE;
+
         long vertexShader = createShaderModule(
                 "/shaders/fullscreen.vert",
                 shaderc_vertex_shader

@@ -15,51 +15,81 @@ import static org.lwjgl.vulkan.KHRAccelerationStructure.*;
 
 public final class BottomLevelAccelerationStructure implements AutoCloseable {
 
+    private static final int VERTEX_STRIDE = 32;
+
     private final VulkanDevice device;
-    private final GpuMesh mesh;
+    private final GeometryArena arena;
+    private final GeometryAllocation allocation;
 
     private long accelerationStructure;
     private long accelerationStructureBuffer;
     private long accelerationStructureMemory;
     private long accelerationStructureAddress;
 
-    public BottomLevelAccelerationStructure(VulkanDevice device, GpuMesh mesh) {
+    public BottomLevelAccelerationStructure(
+            VulkanDevice device,
+            GeometryArena arena,
+            GeometryAllocation allocation
+    ) {
         this.device = device;
-        this.mesh = mesh;
+        this.arena = arena;
+        this.allocation = allocation;
     }
-
 
     public void build() {
         if (accelerationStructure != VK_NULL_HANDLE ||
                 accelerationStructureBuffer != VK_NULL_HANDLE ||
                 accelerationStructureMemory != VK_NULL_HANDLE) {
-            throw new IllegalStateException("BLAS already built or partially initialized");
+            throw new IllegalStateException(
+                    "BLAS already built or partially initialized"
+            );
         }
 
         if (!device.rayTracingSupported()) {
             throw new IllegalStateException("Ray tracing is unavailable");
         }
 
-        if (mesh.vertexAddress() == 0 || mesh.indexAddress() == 0) {
-            throw new IllegalStateException("Mesh has not been uploaded");
+        if (arena.vertexBuffer() == null ||
+                arena.indexBuffer() == null ||
+                arena.vertexBuffer().address() == 0 ||
+                arena.indexBuffer().address() == 0) {
+            throw new IllegalStateException(
+                    "Geometry arena buffers are not uploaded"
+            );
         }
 
-        if (mesh.indexCount() < 3 || mesh.indexCount() % 3 != 0) {
-            throw new IllegalArgumentException("Invalid triangle index count");
+        if (allocation == null ||
+                allocation.vertexCount() <= 0 ||
+                allocation.indexCount() < 3 ||
+                allocation.indexCount() % 3 != 0) {
+            throw new IllegalArgumentException(
+                    "Invalid geometry allocation"
+            );
         }
 
         try {
             try (MemoryStack stack = MemoryStack.stackPush()) {
+
+                long vertexAddress = Math.addExact(
+                        arena.vertexBuffer().address(),
+                        (long) allocation.vertexOffset() * VERTEX_STRIDE
+                );
+
+                long indexAddress = Math.addExact(
+                        arena.indexBuffer().address(),
+                        (long) allocation.indexOffset() * Integer.BYTES
+                );
+
                 VkAccelerationStructureGeometryTrianglesDataKHR triangles =
                         VkAccelerationStructureGeometryTrianglesDataKHR.calloc(stack)
                                 .sType$Default()
                                 .vertexFormat(VK_FORMAT_R32G32B32_SFLOAT)
-                                .vertexStride(32)
-                                .maxVertex(mesh.vertexCount() - 1)
+                                .vertexStride(VERTEX_STRIDE)
+                                .maxVertex(allocation.vertexCount() - 1)
                                 .indexType(VK_INDEX_TYPE_UINT32);
 
-                triangles.vertexData().deviceAddress(mesh.vertexAddress());
-                triangles.indexData().deviceAddress(mesh.indexAddress());
+                triangles.vertexData().deviceAddress(vertexAddress);
+                triangles.indexData().deviceAddress(indexAddress);
 
                 VkAccelerationStructureGeometryKHR.Buffer geometry =
                         VkAccelerationStructureGeometryKHR.calloc(1, stack);
@@ -72,7 +102,7 @@ public final class BottomLevelAccelerationStructure implements AutoCloseable {
                         .triangles(triangles);
 
                 IntBuffer primitiveCounts =
-                        stack.ints(mesh.indexCount() / 3);
+                        stack.ints(allocation.triangleCount());
 
                 VkAccelerationStructureBuildGeometryInfoKHR.Buffer buildInfos =
                         VkAccelerationStructureBuildGeometryInfoKHR.calloc(1, stack);
@@ -137,7 +167,8 @@ public final class BottomLevelAccelerationStructure implements AutoCloseable {
 
                 try {
                     long scratchAddress = getBufferAddress(scratch.buffer());
-                    long alignedScratchAddress = alignUp(scratchAddress, alignment);
+                    long alignedScratchAddress =
+                            alignUp(scratchAddress, alignment);
 
                     buildInfo
                             .dstAccelerationStructure(accelerationStructure)
@@ -148,7 +179,7 @@ public final class BottomLevelAccelerationStructure implements AutoCloseable {
                             VkAccelerationStructureBuildRangeInfoKHR.calloc(1, stack);
 
                     range.get(0)
-                            .primitiveCount(mesh.indexCount() / 3)
+                            .primitiveCount(allocation.triangleCount())
                             .primitiveOffset(0)
                             .firstVertex(0)
                             .transformOffset(0);
@@ -171,19 +202,22 @@ public final class BottomLevelAccelerationStructure implements AutoCloseable {
                         );
 
                 if (accelerationStructureAddress == 0) {
-                    throw new IllegalStateException("Invalid BLAS device address");
+                    throw new IllegalStateException(
+                            "Invalid BLAS device address"
+                    );
                 }
 
                 System.out.println("BLAS created.");
-                System.out.println("BLAS device address: " +
-                        Long.toUnsignedString(accelerationStructureAddress));
+                System.out.println(
+                        "BLAS device address: " +
+                                Long.toUnsignedString(accelerationStructureAddress)
+                );
             }
         } catch (RuntimeException exception) {
             close();
             throw exception;
         }
     }
-
 
     private void createStorage(long size) {
         BufferAllocation allocation = createBuffer(
@@ -441,7 +475,9 @@ public final class BottomLevelAccelerationStructure implements AutoCloseable {
             }
         }
 
-        throw new IllegalStateException("No compatible memory type found");
+        throw new IllegalStateException(
+                "No compatible memory type found"
+        );
     }
 
     private static long alignUp(long value, long alignment) {
@@ -484,10 +520,6 @@ public final class BottomLevelAccelerationStructure implements AutoCloseable {
 
     @Override
     public void close() {
-        if (device.device() == null) {
-            return;
-        }
-
         if (accelerationStructure != VK_NULL_HANDLE) {
             vkDestroyAccelerationStructureKHR(
                     device.device(),

@@ -18,7 +18,9 @@ public final class RoomGeometry {
     public static Mesh create() {
         MeshBuilder builder = new MeshBuilder();
 
-        // Floor: normal points upward.
+        // Carpet floor.
+        builder.material(Material.CARPET);
+
         quad(
                 builder,
                 new Vector3f(-HALF_WIDTH, 0, -HALF_DEPTH),
@@ -28,7 +30,9 @@ public final class RoomGeometry {
                 new Vector3f(0, 1, 0)
         );
 
-        // Ceiling: normal points downward.
+        // Acoustic ceiling tiles.
+        builder.material(Material.CEILING);
+
         quad(
                 builder,
                 new Vector3f(-HALF_WIDTH, HEIGHT, -HALF_DEPTH),
@@ -37,6 +41,9 @@ public final class RoomGeometry {
                 new Vector3f(-HALF_WIDTH, HEIGHT, HALF_DEPTH),
                 new Vector3f(0, -1, 0)
         );
+
+        // Yellow wallpaper.
+        builder.material(Material.WALLPAPER);
 
         // North wall.
         quad(
@@ -120,17 +127,5 @@ public final class RoomGeometry {
 
         builder.triangle(first, first + 1, first + 2);
         builder.triangle(first, first + 2, first + 3);
-    }
-
-    private static int getNextVertexIndex(MeshBuilder builder) {
-        return VertexCounter.next(builder);
-    }
-
-    private static final class VertexCounter {
-        private static int next(MeshBuilder ignored) {
-            return counter++;
-        }
-
-        private static int counter;
     }
 }

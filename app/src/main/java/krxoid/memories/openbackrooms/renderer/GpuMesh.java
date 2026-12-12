@@ -1,6 +1,7 @@
 
 package krxoid.memories.openbackrooms.renderer;
 
+import krxoid.memories.openbackrooms.world.geometry.Material;
 import krxoid.memories.openbackrooms.world.geometry.Mesh;
 import krxoid.memories.openbackrooms.world.geometry.Vertex;
 import org.lwjgl.PointerBuffer;
@@ -28,8 +29,16 @@ public final class GpuMesh implements AutoCloseable {
     private long indexMemory;
     private long indexAddress;
 
+    private long triangleMaterialBuffer;
+    private long triangleMaterialMemory;
+
+    private long materialTextureLayerBuffer;
+    private long materialTextureLayerMemory;
+
     private int vertexCount;
     private int indexCount;
+    private int triangleCount;
+    private int materialCount;
 
     public GpuMesh(VulkanDevice device) {
         this.device = device;
@@ -37,17 +46,20 @@ public final class GpuMesh implements AutoCloseable {
 
     public void upload(Mesh mesh) {
         if (vertexBuffer != VK_NULL_HANDLE ||
-                indexBuffer != VK_NULL_HANDLE) {
+                indexBuffer != VK_NULL_HANDLE ||
+                triangleMaterialBuffer != VK_NULL_HANDLE ||
+                materialTextureLayerBuffer != VK_NULL_HANDLE) {
             throw new IllegalStateException("Mesh already uploaded");
         }
 
         List<Vertex> vertices = mesh.vertices();
+        List<Material> materials = mesh.materials();
+
         int[] indices = mesh.indices();
+        int[] triangleMaterialIndices = mesh.triangleMaterialIndices();
 
         if (vertices.isEmpty() || indices.length == 0) {
-            throw new IllegalArgumentException(
-                    "Cannot upload an empty mesh"
-            );
+            throw new IllegalArgumentException("Cannot upload an empty mesh");
         }
 
         boolean hardwareRT = device.rayTracingSupported();
@@ -58,6 +70,17 @@ public final class GpuMesh implements AutoCloseable {
 
         ByteBuffer indexData = MemoryUtil.memAlloc(
                 Math.multiplyExact(indices.length, Integer.BYTES)
+        );
+
+        ByteBuffer triangleMaterialData = MemoryUtil.memAlloc(
+                Math.multiplyExact(
+                        triangleMaterialIndices.length,
+                        Integer.BYTES
+                )
+        );
+
+        ByteBuffer materialTextureLayerData = MemoryUtil.memAlloc(
+                Math.multiplyExact(materials.size(), Integer.BYTES)
         );
 
         try {
@@ -82,6 +105,20 @@ public final class GpuMesh implements AutoCloseable {
 
             indexData.flip();
 
+            for (int materialIndex : triangleMaterialIndices) {
+                triangleMaterialData.putInt(materialIndex);
+            }
+
+            triangleMaterialData.flip();
+
+            for (Material material : materials) {
+                materialTextureLayerData.putInt(
+                        textureLayerFor(material)
+                );
+            }
+
+            materialTextureLayerData.flip();
+
             BufferAllocation vertexAllocation = createBuffer(
                     vertexData,
                     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
@@ -102,8 +139,31 @@ public final class GpuMesh implements AutoCloseable {
             indexMemory = indexAllocation.memory();
             indexAddress = indexAllocation.address();
 
+            BufferAllocation triangleMaterialAllocation = createBuffer(
+                    triangleMaterialData,
+                    0,
+                    false
+            );
+
+            triangleMaterialBuffer = triangleMaterialAllocation.buffer();
+            triangleMaterialMemory = triangleMaterialAllocation.memory();
+
+            BufferAllocation materialTextureLayerAllocation = createBuffer(
+                    materialTextureLayerData,
+                    0,
+                    false
+            );
+
+            materialTextureLayerBuffer =
+                    materialTextureLayerAllocation.buffer();
+
+            materialTextureLayerMemory =
+                    materialTextureLayerAllocation.memory();
+
             vertexCount = vertices.size();
             indexCount = indices.length;
+            triangleCount = triangleMaterialIndices.length;
+            materialCount = materials.size();
 
         } catch (RuntimeException exception) {
             close();
@@ -111,7 +171,31 @@ public final class GpuMesh implements AutoCloseable {
         } finally {
             MemoryUtil.memFree(vertexData);
             MemoryUtil.memFree(indexData);
+            MemoryUtil.memFree(triangleMaterialData);
+            MemoryUtil.memFree(materialTextureLayerData);
         }
+    }
+
+    private int textureLayerFor(Material material) {
+        if (material.equals(Material.DEFAULT)) {
+            return 0;
+        }
+
+        if (material.equals(Material.WALLPAPER)) {
+            return 1;
+        }
+
+        if (material.equals(Material.CARPET)) {
+            return 2;
+        }
+
+        if (material.equals(Material.CEILING)) {
+            return 3;
+        }
+
+        throw new IllegalArgumentException(
+                "No texture layer assigned to material: " + material
+        );
     }
 
     private BufferAllocation createBuffer(
@@ -263,10 +347,7 @@ public final class GpuMesh implements AutoCloseable {
         }
     }
 
-    private int findMemoryType(
-            int typeBits,
-            int requiredFlags
-    ) {
+    private int findMemoryType(int typeBits, int requiredFlags) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkPhysicalDeviceMemoryProperties properties =
                     VkPhysicalDeviceMemoryProperties.malloc(stack);
@@ -311,6 +392,14 @@ public final class GpuMesh implements AutoCloseable {
         return indexBuffer;
     }
 
+    public long triangleMaterialBuffer() {
+        return triangleMaterialBuffer;
+    }
+
+    public long materialTextureLayerBuffer() {
+        return materialTextureLayerBuffer;
+    }
+
     public long vertexAddress() {
         return vertexAddress;
     }
@@ -325,6 +414,14 @@ public final class GpuMesh implements AutoCloseable {
 
     public int indexCount() {
         return indexCount;
+    }
+
+    public int triangleCount() {
+        return triangleCount;
+    }
+
+    public int materialCount() {
+        return materialCount;
     }
 
     @Override
@@ -353,10 +450,48 @@ public final class GpuMesh implements AutoCloseable {
             indexMemory = VK_NULL_HANDLE;
         }
 
+        if (triangleMaterialBuffer != VK_NULL_HANDLE) {
+            vkDestroyBuffer(
+                    device.device(),
+                    triangleMaterialBuffer,
+                    null
+            );
+            triangleMaterialBuffer = VK_NULL_HANDLE;
+        }
+
+        if (triangleMaterialMemory != VK_NULL_HANDLE) {
+            vkFreeMemory(
+                    device.device(),
+                    triangleMaterialMemory,
+                    null
+            );
+            triangleMaterialMemory = VK_NULL_HANDLE;
+        }
+
+        if (materialTextureLayerBuffer != VK_NULL_HANDLE) {
+            vkDestroyBuffer(
+                    device.device(),
+                    materialTextureLayerBuffer,
+                    null
+            );
+            materialTextureLayerBuffer = VK_NULL_HANDLE;
+        }
+
+        if (materialTextureLayerMemory != VK_NULL_HANDLE) {
+            vkFreeMemory(
+                    device.device(),
+                    materialTextureLayerMemory,
+                    null
+            );
+            materialTextureLayerMemory = VK_NULL_HANDLE;
+        }
+
         vertexAddress = 0;
         indexAddress = 0;
         vertexCount = 0;
         indexCount = 0;
+        triangleCount = 0;
+        materialCount = 0;
     }
 
     private record BufferAllocation(

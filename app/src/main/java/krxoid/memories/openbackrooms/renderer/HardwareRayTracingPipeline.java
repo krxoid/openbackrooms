@@ -16,7 +16,7 @@ import static org.lwjgl.vulkan.KHRRayTracingPipeline.*;
 
 public final class HardwareRayTracingPipeline implements AutoCloseable {
 
-    private static final int SHADER_GROUP_COUNT = 3;
+    private static final int SHADER_GROUP_COUNT = 4;
 
     private final VulkanDevice device;
 
@@ -68,31 +68,89 @@ public final class HardwareRayTracingPipeline implements AutoCloseable {
         }
     }
 
+
+
     private void createDescriptorSetLayout() {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkDescriptorSetLayoutBinding.Buffer bindings =
-                    VkDescriptorSetLayoutBinding.calloc(4, stack);
+                    VkDescriptorSetLayoutBinding.calloc(11, stack);
 
+            // 0: Ray tracing output image
             bindings.get(0)
                     .binding(0)
                     .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
                     .descriptorCount(1)
                     .stageFlags(VK_SHADER_STAGE_RAYGEN_BIT_KHR);
 
+            // 1: Top-level acceleration structure
             bindings.get(1)
                     .binding(1)
                     .descriptorType(VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
                     .descriptorCount(1)
-                    .stageFlags(VK_SHADER_STAGE_RAYGEN_BIT_KHR);
+                    .stageFlags(
+                            VK_SHADER_STAGE_RAYGEN_BIT_KHR |
+                                    VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR
+                    );
 
+            // 2: Vertex data
             bindings.get(2)
                     .binding(2)
                     .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
                     .descriptorCount(1)
                     .stageFlags(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR);
 
+            // 3: Index data
             bindings.get(3)
                     .binding(3)
+                    .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .descriptorCount(1)
+                    .stageFlags(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR);
+
+            // 4: Triangle material indices
+            bindings.get(4)
+                    .binding(4)
+                    .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .descriptorCount(1)
+                    .stageFlags(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR);
+
+            // 5: Material -> texture layer
+            bindings.get(5)
+                    .binding(5)
+                    .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .descriptorCount(1)
+                    .stageFlags(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR);
+
+            // 6: Albedo texture array
+            bindings.get(6)
+                    .binding(6)
+                    .descriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                    .descriptorCount(1)
+                    .stageFlags(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR);
+
+            // 7: Normal texture array
+            bindings.get(7)
+                    .binding(7)
+                    .descriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                    .descriptorCount(1)
+                    .stageFlags(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR);
+
+            // 8: Roughness texture array
+            bindings.get(8)
+                    .binding(8)
+                    .descriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                    .descriptorCount(1)
+                    .stageFlags(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR);
+
+            // 9: Metallic texture array
+            bindings.get(9)
+                    .binding(9)
+                    .descriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                    .descriptorCount(1)
+                    .stageFlags(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR);
+
+            // 10: Per-chunk geometry metadata
+            bindings.get(10)
+                    .binding(10)
                     .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
                     .descriptorCount(1)
                     .stageFlags(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR);
@@ -117,6 +175,7 @@ public final class HardwareRayTracingPipeline implements AutoCloseable {
             descriptorSetLayout = pointer.get(0);
         }
     }
+
 
     private static final int CAMERA_PUSH_CONSTANT_SIZE = 80;
 
@@ -156,6 +215,7 @@ public final class HardwareRayTracingPipeline implements AutoCloseable {
         long raygenModule = VK_NULL_HANDLE;
         long missModule = VK_NULL_HANDLE;
         long closestHitModule = VK_NULL_HANDLE;
+        long shadowMissModule = VK_NULL_HANDLE;
 
         try {
             raygenModule = createShaderModule(
@@ -165,6 +225,11 @@ public final class HardwareRayTracingPipeline implements AutoCloseable {
 
             missModule = createShaderModule(
                     "/shaders/miss.rmiss",
+                    org.lwjgl.util.shaderc.Shaderc.shaderc_glsl_miss_shader
+            );
+
+            shadowMissModule = createShaderModule(
+                    "/shaders/shadow_miss.rmiss",
                     org.lwjgl.util.shaderc.Shaderc.shaderc_glsl_miss_shader
             );
 
@@ -194,6 +259,12 @@ public final class HardwareRayTracingPipeline implements AutoCloseable {
 
                 stages.get(2)
                         .sType$Default()
+                        .stage(VK_SHADER_STAGE_MISS_BIT_KHR)
+                        .module(shadowMissModule)
+                        .pName(stack.UTF8("main"));
+
+                stages.get(3)
+                        .sType$Default()
                         .stage(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR)
                         .module(closestHitModule)
                         .pName(stack.UTF8("main"));
@@ -204,6 +275,7 @@ public final class HardwareRayTracingPipeline implements AutoCloseable {
                                 stack
                         );
 
+                // Group 0: Ray generation
                 groups.get(0)
                         .sType$Default()
                         .type(VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR)
@@ -212,6 +284,7 @@ public final class HardwareRayTracingPipeline implements AutoCloseable {
                         .anyHitShader(VK_SHADER_UNUSED_KHR)
                         .intersectionShader(VK_SHADER_UNUSED_KHR);
 
+                // Group 1: Primary miss
                 groups.get(1)
                         .sType$Default()
                         .type(VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR)
@@ -220,13 +293,21 @@ public final class HardwareRayTracingPipeline implements AutoCloseable {
                         .anyHitShader(VK_SHADER_UNUSED_KHR)
                         .intersectionShader(VK_SHADER_UNUSED_KHR);
 
+                // Group 2: Shadow miss
                 groups.get(2)
                         .sType$Default()
-                        .type(
-                                VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR
-                        )
+                        .type(VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR)
+                        .generalShader(2)
+                        .closestHitShader(VK_SHADER_UNUSED_KHR)
+                        .anyHitShader(VK_SHADER_UNUSED_KHR)
+                        .intersectionShader(VK_SHADER_UNUSED_KHR);
+
+                // Group 3: Closest hit
+                groups.get(3)
+                        .sType$Default()
+                        .type(VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR)
                         .generalShader(VK_SHADER_UNUSED_KHR)
-                        .closestHitShader(2)
+                        .closestHitShader(3)
                         .anyHitShader(VK_SHADER_UNUSED_KHR)
                         .intersectionShader(VK_SHADER_UNUSED_KHR);
 
@@ -237,7 +318,7 @@ public final class HardwareRayTracingPipeline implements AutoCloseable {
                         .sType$Default()
                         .pStages(stages)
                         .pGroups(groups)
-                        .maxPipelineRayRecursionDepth(1)
+                        .maxPipelineRayRecursionDepth(2)
                         .layout(pipelineLayout);
 
                 LongBuffer pointer = stack.mallocLong(1);
@@ -263,6 +344,14 @@ public final class HardwareRayTracingPipeline implements AutoCloseable {
 
             if (missModule != VK_NULL_HANDLE) {
                 vkDestroyShaderModule(device.device(), missModule, null);
+            }
+
+            if (shadowMissModule != VK_NULL_HANDLE) {
+                vkDestroyShaderModule(
+                        device.device(),
+                        shadowMissModule,
+                        null
+                );
             }
 
             if (closestHitModule != VK_NULL_HANDLE) {
@@ -309,6 +398,7 @@ public final class HardwareRayTracingPipeline implements AutoCloseable {
         }
     }
 
+
     private void createShaderBindingTable() {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkPhysicalDeviceRayTracingPipelinePropertiesKHR properties =
@@ -334,9 +424,10 @@ public final class HardwareRayTracingPipeline implements AutoCloseable {
                 );
             }
 
+            // Three independently aligned regions:
+            // raygen (1 record), miss (2 records), hit (1 record).
             long allocationSize =
-                    stride * SHADER_GROUP_COUNT +
-                            (long) baseAlignment * SHADER_GROUP_COUNT;
+                    stride * 4L + (long) baseAlignment * 3L;
 
             VkBufferCreateInfo bufferInfo =
                     VkBufferCreateInfo.calloc(stack)
@@ -442,24 +533,24 @@ public final class HardwareRayTracingPipeline implements AutoCloseable {
                     "Retrieving RT shader group handles"
             );
 
-            long firstAddress = alignUp(sbtAddress, baseAlignment);
-            long firstOffset = firstAddress - sbtAddress;
+            // Align each region's starting address.
+            long raygenAddress = alignUp(sbtAddress, baseAlignment);
+            long raygenOffset = raygenAddress - sbtAddress;
 
-            long secondAddress = alignUp(
-                    firstAddress + stride,
+            long missAddress = alignUp(
+                    raygenAddress + stride,
                     baseAlignment
             );
+            long missOffset = missAddress - sbtAddress;
 
-            long secondOffset = secondAddress - sbtAddress;
-
-            long thirdAddress = alignUp(
-                    secondAddress + stride,
+            // Two consecutive miss records: groups 1 and 2.
+            long hitAddress = alignUp(
+                    missAddress + stride * 2L,
                     baseAlignment
             );
+            long hitOffset = hitAddress - sbtAddress;
 
-            long thirdOffset = thirdAddress - sbtAddress;
-
-            long requiredSize = thirdOffset + stride;
+            long requiredSize = hitOffset + stride;
 
             if (requiredSize > requirements.size()) {
                 throw new IllegalStateException(
@@ -484,23 +575,47 @@ public final class HardwareRayTracingPipeline implements AutoCloseable {
             try {
                 long destination = mapped.get(0);
 
-                copyHandle(handles, 0, destination + firstOffset, handleSize);
-                copyHandle(handles, handleSize, destination + secondOffset, handleSize);
-                copyHandle(handles, handleSize * 2, destination + thirdOffset, handleSize);
+                // Group 0: ray generation.
+                copyHandle(
+                        handles, 0,
+                        destination + raygenOffset,
+                        handleSize
+                );
+
+                // Group 1: primary miss.
+                copyHandle(
+                        handles, handleSize,
+                        destination + missOffset,
+                        handleSize
+                );
+
+                // Group 2: shadow miss.
+                copyHandle(
+                        handles, handleSize * 2,
+                        destination + missOffset + stride,
+                        handleSize
+                );
+
+                // Group 3: closest hit.
+                copyHandle(
+                        handles, handleSize * 3,
+                        destination + hitOffset,
+                        handleSize
+                );
             } finally {
                 vkUnmapMemory(device.device(), sbtMemory);
             }
 
-            raygenAddress = firstAddress;
-            missAddress = secondAddress;
-            hitAddress = thirdAddress;
+            this.raygenAddress = raygenAddress;
+            this.missAddress = missAddress;
+            this.hitAddress = hitAddress;
 
             raygenStride = stride;
             missStride = stride;
             hitStride = stride;
 
             raygenSize = stride;
-            missSize = stride;
+            missSize = stride * 2L;
             hitSize = stride;
         }
     }

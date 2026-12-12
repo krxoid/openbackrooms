@@ -12,6 +12,7 @@ import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 import java.nio.LongBuffer;
 import java.util.List;
+import java.util.UUID;
 
 import static org.lwjgl.util.shaderc.Shaderc.*;
 import static org.lwjgl.vulkan.VK10.*;
@@ -46,6 +47,9 @@ public final class RasterRenderer implements Renderer {
     private VkCommandBuffer[] commandBuffers = new VkCommandBuffer[0];
     private HardwareRayTracingPass hardwareRayTracingPass;
     private RayTracingPresentationPass rayTracingPresentationPass;
+    private GeometryArena geometryArena;
+    private GeometryAllocation roomAllocation;
+    private UUID roomChunkId;
 
     private final long[] imageAvailable = new long[FRAMES_IN_FLIGHT];
     private final long[] inFlightFences = new long[FRAMES_IN_FLIGHT];
@@ -75,6 +79,20 @@ public final class RasterRenderer implements Renderer {
         roomMesh.upload(roomGeometry);
 
         if (enableHardwareRayTracing) {
+            geometryArena = new GeometryArena(
+                    roomGeometry.vertices().size(),
+                    roomGeometry.indices().length,
+                    roomGeometry.triangleMaterialIndices().length,
+                    roomGeometry.materials().size()
+            );
+
+            geometryArena.initializeGpu(device);
+
+            roomChunkId = UUID.randomUUID();
+            roomAllocation = geometryArena.upload(roomChunkId, roomGeometry);
+        }
+
+        if (enableHardwareRayTracing) {
             if (!device.rayTracingSupported()) {
                 throw new IllegalStateException(
                         "Hardware ray tracing was requested, but the device " +
@@ -84,7 +102,8 @@ public final class RasterRenderer implements Renderer {
 
             hardwareRayTracingPass = new HardwareRayTracingPass(
                     device,
-                    roomMesh,
+                    geometryArena,
+                    roomAllocation,
                     swapchain.width(),
                     swapchain.height()
             );
@@ -1078,6 +1097,11 @@ public final class RasterRenderer implements Renderer {
             rayTracingPresentationPass = null;
         }
 
+        if (geometryArena != null) {
+            geometryArena.close();
+            geometryArena = null;
+        }
+
         if (hardwareRayTracingPass != null) {
             hardwareRayTracingPass.close();
             hardwareRayTracingPass = null;
@@ -1099,13 +1123,20 @@ public final class RasterRenderer implements Renderer {
             }
         }
 
-        for (int i = 0; i < renderFinished.length; i++) {
-            if (renderFinished[i] != VK_NULL_HANDLE) {
-                vkDestroySemaphore(
-                        device.device(), renderFinished[i], null
-                );
-                renderFinished[i] = VK_NULL_HANDLE;
+        if (renderFinished != null) {
+            for (int i = 0; i < renderFinished.length; i++) {
+                if (renderFinished[i] != VK_NULL_HANDLE) {
+                    vkDestroySemaphore(
+                            device.device(),
+                            renderFinished[i],
+                            null
+                    );
+
+                    renderFinished[i] = VK_NULL_HANDLE;
+                }
             }
+
+            renderFinished = null;
         }
 
         if (commandPool != VK_NULL_HANDLE) {

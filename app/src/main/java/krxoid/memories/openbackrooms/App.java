@@ -2,9 +2,12 @@
 package krxoid.memories.openbackrooms;
 
 import krxoid.memories.openbackrooms.renderer.*;
-import krxoid.memories.openbackrooms.world.geometry.Mesh;
-import krxoid.memories.openbackrooms.world.geometry.RoomGeometry;
-
+import krxoid.memories.openbackrooms.world.ChunkCoordinate;
+import krxoid.memories.openbackrooms.world.RegionCoordinate;
+import krxoid.memories.openbackrooms.world.World;
+import krxoid.memories.openbackrooms.world.WorldConfig;
+import krxoid.memories.openbackrooms.world.generation.TerrainGenerator;
+import krxoid.memories.openbackrooms.world.geometry.*;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.glfw.GLFWCursorPosCallback;
 import org.lwjgl.glfw.GLFWErrorCallback;
@@ -46,7 +49,25 @@ public final class App {
         long window = 0;
         boolean glfwInitialized = false;
 
-        Mesh room = RoomGeometry.create();
+        World world = new World(
+                new WorldConfig(12345L, 240.0, 16)
+        );
+
+        MeshBuilder worldMesh = new MeshBuilder();
+
+        for (int z = 0; z < 3; z++) {
+            for (int x = 0; x < 3; x++) {
+                Mesh chunkMesh = TerrainGenerator.generate(
+                        world,
+                        new RegionCoordinate(0, 0, 0),
+                        new ChunkCoordinate(x, 0, z)
+                );
+
+                appendMesh(worldMesh, chunkMesh);
+            }
+        }
+
+        Mesh room = worldMesh.build();
 
         try {
             if (!glfwInit()) {
@@ -363,6 +384,39 @@ public final class App {
             if (callback != null) {
                 callback.free();
             }
+        }
+    }
+
+    private static void appendMesh(
+            MeshBuilder target,
+            Mesh source
+    ) {
+        int offset = target.vertexCount();
+
+        for (Material material : source.materials()) {
+            target.material(material);
+        }
+
+        for (Vertex vertex : source.vertices()) {
+            target.vertex(
+                    vertex.position(),
+                    vertex.normal(),
+                    vertex.texCoord()
+            );
+        }
+
+        int[] indices = source.indices();
+        int[] materialIndices = source.triangleMaterialIndices();
+
+        for (int i = 0; i < indices.length; i += 3) {
+            int materialIndex = materialIndices[i / 3];
+
+            target.triangle(
+                    indices[i] + offset,
+                    indices[i + 1] + offset,
+                    indices[i + 2] + offset,
+                    source.materials().get(materialIndex)
+            );
         }
     }
 }
