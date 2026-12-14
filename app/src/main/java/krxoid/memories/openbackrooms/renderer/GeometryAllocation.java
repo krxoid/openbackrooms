@@ -1,3 +1,4 @@
+
 package krxoid.memories.openbackrooms.renderer;
 
 public record GeometryAllocation(
@@ -7,6 +8,7 @@ public record GeometryAllocation(
         int indexCount,
         int triangleMaterialOffset,
         int materialTextureLayerOffset,
+        int materialEmissionOffset,
         int materialCount
 ) {
     public GeometryAllocation {
@@ -14,6 +16,7 @@ public record GeometryAllocation(
                 indexOffset < 0 || indexCount <= 0 ||
                 triangleMaterialOffset < 0 ||
                 materialTextureLayerOffset < 0 ||
+                materialEmissionOffset < 0 ||
                 materialCount <= 0) {
             throw new IllegalArgumentException(
                     "Invalid geometry allocation"

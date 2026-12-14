@@ -293,7 +293,8 @@ public final class VulkanDevice implements AutoCloseable {
 
         return addressFeatures.bufferDeviceAddress()
                 && accelerationFeatures.accelerationStructure()
-                && rayTracingFeatures.rayTracingPipeline();
+                && rayTracingFeatures.rayTracingPipeline()
+                && features.features().shaderStorageImageExtendedFormats();
     }
 
 
@@ -350,6 +351,10 @@ public final class VulkanDevice implements AutoCloseable {
             VkPhysicalDeviceFeatures2 features =
                     VkPhysicalDeviceFeatures2.calloc(stack)
                             .sType$Default();
+
+            if (enableRayTracing) {
+                features.features().shaderStorageImageExtendedFormats(true);
+            }
 
             VkPhysicalDeviceBufferDeviceAddressFeatures addressFeatures = null;
             VkPhysicalDeviceAccelerationStructureFeaturesKHR accelerationFeatures = null;

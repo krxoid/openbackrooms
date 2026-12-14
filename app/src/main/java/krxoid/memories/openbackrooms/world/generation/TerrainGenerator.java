@@ -7,9 +7,22 @@ import krxoid.memories.openbackrooms.world.geometry.*;
 import org.joml.Vector2f;
 import org.joml.Vector3f;
 
+import java.util.ArrayList;
+import java.util.List;
+
 public final class TerrainGenerator {
 
     private static final double CELL_SIZE = 2.0;
+    private static final double CEILING_TILE_SIZE = 0.5;
+    private static final int LIGHT_TILE_INTERVAL = 4;
+    private static final float LIGHT_PANEL_SIZE = 0.42f;
+
+    private static final Material LIGHT_PANEL = new Material(
+            0.92f, 0.91f, 0.84f,
+            0.25f, 0.0f,
+            1.0f, 0.94f, 0.78f,
+            5.0f
+    );
     private static final float WALL_HEIGHT = 3.2f;
     private static final float DOOR_HEIGHT = 2.2f;
     private static final float DOOR_WIDTH = 1.0f;
@@ -20,7 +33,21 @@ public final class TerrainGenerator {
 
     private TerrainGenerator() {}
 
+    /**
+     * Compatibility entry point for callers that only need geometry.
+     */
     public static Mesh generate(
+            World world,
+            RegionCoordinate region,
+            ChunkCoordinate chunk
+    ) {
+        return generateChunk(world, region, chunk).mesh();
+    }
+
+    /**
+     * Generates chunk geometry and its independently managed area lights.
+     */
+    public static GeneratedChunk generateChunk(
             World world,
             RegionCoordinate region,
             ChunkCoordinate chunk
@@ -36,11 +63,16 @@ public final class TerrainGenerator {
         double chunkSize = config.chunkSize();
         double regionSize = config.regionSize();
 
-        if (config.chunkSize() % CELL_SIZE != 0 ||
-                Math.abs(regionSize / CELL_SIZE
-                        - Math.rint(regionSize / CELL_SIZE)) > 1e-9) {
+        if (Math.abs(chunkSize / CELL_SIZE
+                - Math.rint(chunkSize / CELL_SIZE)) > 1e-9
+                || Math.abs(regionSize / CELL_SIZE
+                - Math.rint(regionSize / CELL_SIZE)) > 1e-9
+                || Math.abs(chunkSize / CEILING_TILE_SIZE
+                - Math.rint(chunkSize / CEILING_TILE_SIZE)) > 1e-9
+                || Math.abs(regionSize / CEILING_TILE_SIZE
+                - Math.rint(regionSize / CEILING_TILE_SIZE)) > 1e-9) {
             throw new IllegalArgumentException(
-                    "Region and chunk dimensions must align to 2m cells"
+                    "Region and chunk dimensions must align to ceiling tiles"
             );
         }
 
@@ -53,14 +85,38 @@ public final class TerrainGenerator {
         long startX = alignedCellCoordinate(originX);
         long startZ = alignedCellCoordinate(originZ);
 
+        long startTileX = alignedTileCoordinate(originX);
+        long startTileZ = alignedTileCoordinate(originZ);
+
         int cells = (int) (chunkSize / CELL_SIZE);
 
         MeshBuilder builder = new MeshBuilder();
+        List<AreaLight> lights = new ArrayList<>();
 
-        generateSurfaces(builder, cells);
+        generateSurfaces(
+                builder,
+                lights,
+                startTileX,
+                startTileZ,
+                cells
+        );
+
         generateWalls(builder, config.seed(), startX, startZ, cells);
 
-        return builder.build();
+        return new GeneratedChunk(builder.build(), lights);
+    }
+
+    private static long alignedTileCoordinate(double position) {
+        double coordinate = position / CEILING_TILE_SIZE;
+        long rounded = Math.round(coordinate);
+
+        if (Math.abs(coordinate - rounded) > 1e-7) {
+            throw new IllegalArgumentException(
+                    "Chunk origin does not align to ceiling tiles"
+            );
+        }
+
+        return rounded;
     }
 
     private static long alignedCellCoordinate(double position) {
@@ -78,8 +134,15 @@ public final class TerrainGenerator {
 
     private static void generateSurfaces(
             MeshBuilder builder,
+            List<AreaLight> lights,
+            long startTileX,
+            long startTileZ,
             int cells
     ) {
+        int tilesPerAxis = (int) (CELL_SIZE / CEILING_TILE_SIZE) * cells;
+        float tileSize = (float) CEILING_TILE_SIZE;
+        float halfPanel = LIGHT_PANEL_SIZE * 0.5f;
+
         for (int z = 0; z < cells; z++) {
             for (int x = 0; x < cells; x++) {
                 float x0 = x * (float) CELL_SIZE;
@@ -87,9 +150,8 @@ public final class TerrainGenerator {
                 float x1 = x0 + (float) CELL_SIZE;
                 float z1 = z0 + (float) CELL_SIZE;
 
-                // Carpet floor, normal pointing upward.
+                // Carpet floor.
                 builder.material(Material.CARPET);
-
                 quad(
                         builder,
                         new Vector3f(x0, 0, z0),
@@ -98,18 +160,63 @@ public final class TerrainGenerator {
                         new Vector3f(x1, 0, z0),
                         new Vector3f(0, 1, 0)
                 );
+            }
+        }
 
-                // Ceiling, normal pointing downward.
-                builder.material(Material.CEILING);
+        // Globally aligned suspended ceiling grid.
+        for (int tz = 0; tz < tilesPerAxis; tz++) {
+            for (int tx = 0; tx < tilesPerAxis; tx++) {
+                long globalTileX = startTileX + tx;
+                long globalTileZ = startTileZ + tz;
 
-                quad(
-                        builder,
-                        new Vector3f(x0, WALL_HEIGHT, z0),
-                        new Vector3f(x1, WALL_HEIGHT, z0),
-                        new Vector3f(x1, WALL_HEIGHT, z1),
-                        new Vector3f(x0, WALL_HEIGHT, z1),
-                        new Vector3f(0, -1, 0)
-                );
+                float x0 = tx * tileSize;
+                float z0 = tz * tileSize;
+                float x1 = x0 + tileSize;
+                float z1 = z0 + tileSize;
+
+                boolean lightTile =
+                        Math.floorMod(globalTileX, LIGHT_TILE_INTERVAL)
+                                == LIGHT_TILE_INTERVAL / 2
+                        && Math.floorMod(globalTileZ, LIGHT_TILE_INTERVAL)
+                                == LIGHT_TILE_INTERVAL / 2;
+
+                if (lightTile) {
+                    float centerX = (x0 + x1) * 0.5f;
+                    float centerZ = (z0 + z1) * 0.5f;
+
+                    // Recessed square luminous panel, slightly below the tiles.
+                    builder.material(LIGHT_PANEL);
+                    quad(
+                            builder,
+                            new Vector3f(centerX - halfPanel, WALL_HEIGHT - 0.005f,
+                                    centerZ - halfPanel),
+                            new Vector3f(centerX + halfPanel, WALL_HEIGHT - 0.005f,
+                                    centerZ - halfPanel),
+                            new Vector3f(centerX + halfPanel, WALL_HEIGHT - 0.005f,
+                                    centerZ + halfPanel),
+                            new Vector3f(centerX - halfPanel, WALL_HEIGHT - 0.005f,
+                                    centerZ + halfPanel),
+                            new Vector3f(0, -1, 0)
+                    );
+
+                    // The emitter faces down into the room.
+                    lights.add(new AreaLight(
+                            new Vector3f(centerX, WALL_HEIGHT - 0.055f, centerZ),
+                            new Vector3f(halfPanel * 0.9f, 0, 0),
+                            new Vector3f(0, 0, halfPanel * 0.9f),
+                            new Vector3f(22.0f, 20.0f, 16.0f)
+                    ));
+                } else {
+                    builder.material(Material.CEILING);
+                    quad(
+                            builder,
+                            new Vector3f(x0, WALL_HEIGHT, z0),
+                            new Vector3f(x1, WALL_HEIGHT, z0),
+                            new Vector3f(x1, WALL_HEIGHT, z1),
+                            new Vector3f(x0, WALL_HEIGHT, z1),
+                            new Vector3f(0, -1, 0)
+                    );
+                }
             }
         }
     }

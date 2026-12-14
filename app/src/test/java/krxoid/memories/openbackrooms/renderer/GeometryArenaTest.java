@@ -28,7 +28,7 @@ class GeometryArenaTest {
 
     @Test
     void allocatesGeometryForChunk() {
-        GeometryArena arena = new GeometryArena(100, 300, 100, 20);
+        GeometryArena arena = new GeometryArena(100, 300, 100, 20, 4);
         UUID chunkId = UUID.randomUUID();
 
         GeometryAllocation allocation = arena.allocate(chunkId, createMesh());
@@ -41,7 +41,7 @@ class GeometryArenaTest {
 
     @Test
     void rejectsDuplicateChunkAllocation() {
-        GeometryArena arena = new GeometryArena(100, 300, 100, 20);
+        GeometryArena arena = new GeometryArena(100, 300, 100, 20, 4);
         UUID chunkId = UUID.randomUUID();
 
         arena.allocate(chunkId, createMesh());
@@ -54,7 +54,7 @@ class GeometryArenaTest {
 
     @Test
     void releasesChunkAllocation() {
-        GeometryArena arena = new GeometryArena(100, 300, 100, 20);
+        GeometryArena arena = new GeometryArena(100, 300, 100, 20, 4);
         UUID chunkId = UUID.randomUUID();
 
         arena.allocate(chunkId, createMesh());
@@ -66,7 +66,7 @@ class GeometryArenaTest {
 
     @Test
     void reusesReleasedAllocation() {
-        GeometryArena arena = new GeometryArena(100, 300, 100, 20);
+        GeometryArena arena = new GeometryArena(100, 300, 100, 20, 4);
 
         UUID first = UUID.randomUUID();
         UUID second = UUID.randomUUID();

@@ -11,10 +11,15 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 
+import static org.lwjgl.vulkan.VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+
 public final class GeometryArena implements AutoCloseable {
 
     private static final int VERTEX_STRIDE = 32;
-    private static final int METADATA_STRIDE = 8 * Integer.BYTES;
+    private static final int METADATA_STRIDE = 9 * Integer.BYTES;
+    private static final int EMISSION_STRIDE = 4 * Float.BYTES;
+
+    private final RangeAllocator materialEmissions;
 
     private final RangeAllocator metadataSlots;
     private final Map<UUID, Integer> chunkSlots = new HashMap<>();
@@ -27,11 +32,14 @@ public final class GeometryArena implements AutoCloseable {
     private final Map<UUID, GeometryAllocation> allocations =
             new HashMap<>();
 
+    private final int metadataCapacity;
+
     private GpuBuffer vertexBuffer;
     private GpuBuffer indexBuffer;
     private GpuBuffer triangleMaterialBuffer;
     private GpuBuffer materialLayerBuffer;
     private GpuBuffer metadataBuffer;
+    GpuBuffer materialEmissionBuffer;
 
     public GeometryArena(
             int vertexCapacity,
@@ -45,6 +53,8 @@ public final class GeometryArena implements AutoCloseable {
         triangleMaterials = new RangeAllocator(triangleMaterialCapacity);
         materialLayers = new RangeAllocator(materialLayerCapacity);
         metadataSlots = new RangeAllocator(metadataCapacity);
+        this.metadataCapacity = metadataCapacity;
+        materialEmissions = new RangeAllocator(materialLayerCapacity);
     }
 
     public void initializeGpu(VulkanDevice device) {
@@ -64,6 +74,15 @@ public final class GeometryArena implements AutoCloseable {
             );
             materialLayerBuffer = createBuffer(
                     device, materialLayers.capacity(), Integer.BYTES
+            );
+            materialEmissionBuffer = createBuffer(
+                    device, materialEmissions.capacity(), EMISSION_STRIDE
+            );
+            metadataBuffer = new GpuBuffer(device);
+            metadataBuffer.create(
+                    (long) metadataCapacity * METADATA_STRIDE,
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                    null
             );
         } catch (RuntimeException exception) {
             close();
@@ -103,22 +122,24 @@ public final class GeometryArena implements AutoCloseable {
         int indexOffset = -1;
         int triangleMaterialOffset = -1;
         int materialLayerOffset = -1;
+        int materialEmissionOffset = -1;
 
         try {
             vertexOffset = vertices.allocate(vertexCount, 1);
             indexOffset = indices.allocate(indexCount, 1);
-            triangleMaterialOffset =
-                    triangleMaterials.allocate(triangleCount, 1);
+            triangleMaterialOffset = triangleMaterials.allocate(triangleCount, 1);
             materialLayerOffset = materialLayers.allocate(materialCount, 1);
+            materialEmissionOffset = materialEmissions.allocate(materialCount, 1);
 
             GeometryAllocation allocation = new GeometryAllocation(
                     vertexOffset,
-                    vertexCount,
+                    mesh.vertices().size(),
                     indexOffset,
-                    indexCount,
+                    mesh.indices().length,
                     triangleMaterialOffset,
                     materialLayerOffset,
-                    materialCount
+                    materialEmissionOffset,
+                    mesh.materials().size()
             );
 
             int metadataSlot = metadataSlots.allocate(1, 1);
@@ -145,6 +166,9 @@ public final class GeometryArena implements AutoCloseable {
             if (vertexOffset >= 0) {
                 vertices.release(vertexOffset, vertexCount);
             }
+            if (materialEmissionOffset >= 0) {
+                materialEmissions.release(materialEmissionOffset, materialCount);
+            }
 
             throw exception;
         }
@@ -162,6 +186,7 @@ public final class GeometryArena implements AutoCloseable {
             uploadIndices(allocation, mesh);
             uploadTriangleMaterials(allocation, mesh);
             uploadMaterialLayers(allocation, mesh);
+            uploadMaterialEmissions(allocation, mesh);
             uploadMetadata(chunkId, allocation);
             return allocation;
         } catch (RuntimeException exception) {
@@ -266,6 +291,34 @@ public final class GeometryArena implements AutoCloseable {
         }
     }
 
+    private void uploadMaterialEmissions(
+            GeometryAllocation allocation,
+            Mesh mesh
+    ) {
+        ByteBuffer data = MemoryUtil.memAlloc(
+                allocation.materialCount() * EMISSION_STRIDE
+        );
+
+        try {
+            for (Material material : mesh.materials()) {
+                data.putFloat(material.emissionRed());
+                data.putFloat(material.emissionGreen());
+                data.putFloat(material.emissionBlue());
+                data.putFloat(material.emissionStrength());
+            }
+
+            data.flip();
+
+            materialEmissionBuffer.upload(
+                    (long) allocation.materialEmissionOffset()
+                            * EMISSION_STRIDE,
+                    data
+            );
+        } finally {
+            MemoryUtil.memFree(data);
+        }
+    }
+
     private void uploadMetadata(
             UUID chunkId,
             GeometryAllocation allocation
@@ -283,6 +336,7 @@ public final class GeometryArena implements AutoCloseable {
             data.putInt(allocation.triangleCount());
             data.putInt(allocation.materialTextureLayerOffset());
             data.putInt(allocation.materialCount());
+            data.putInt(allocation.materialEmissionOffset());
 
             data.flip();
 
@@ -300,6 +354,7 @@ public final class GeometryArena implements AutoCloseable {
         if (material.equals(Material.WALLPAPER)) return 1;
         if (material.equals(Material.CARPET)) return 2;
         if (material.equals(Material.CEILING)) return 3;
+        if (material.equals(Material.LIGHT_PANEL)) return 3;
 
         throw new IllegalArgumentException(
                 "Unsupported material: " + material
@@ -333,6 +388,10 @@ public final class GeometryArena implements AutoCloseable {
         materialLayers.release(
                 allocation.materialTextureLayerOffset(), allocation.materialCount()
         );
+        materialEmissions.release(
+                allocation.materialEmissionOffset(),
+                allocation.materialCount()
+        );
     }
 
     public GeometryAllocation allocation(UUID chunkId) {
@@ -359,6 +418,10 @@ public final class GeometryArena implements AutoCloseable {
         return materialLayerBuffer;
     }
 
+    public GpuBuffer materialEmissionBuffer() {
+        return materialEmissionBuffer;
+    }
+
     public GpuBuffer metadataBuffer() {
         return metadataBuffer;
     }
@@ -381,11 +444,15 @@ public final class GeometryArena implements AutoCloseable {
         }
         if (metadataBuffer != null) {
             metadataBuffer.close();
-            materialLayerBuffer = null;
+            metadataBuffer = null;
         }
         if (triangleMaterialBuffer != null) {
             triangleMaterialBuffer.close();
             triangleMaterialBuffer = null;
+        }
+        if (materialEmissionBuffer != null) {
+            materialEmissionBuffer.close();
+            materialEmissionBuffer = null;
         }
         if (indexBuffer != null) {
             indexBuffer.close();

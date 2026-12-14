@@ -1,6 +1,7 @@
 package krxoid.memories.openbackrooms.renderer;
 
 import krxoid.memories.openbackrooms.world.geometry.Mesh;
+import java.util.List;
 
 public final class RendererFactory {
 
@@ -21,6 +22,7 @@ public final class RendererFactory {
                             swapchain,
                             roomGeometry,
                             camera,
+                            List.of(),
                             false
                     );
 
@@ -30,6 +32,7 @@ public final class RendererFactory {
                             swapchain,
                             roomGeometry,
                             camera,
+                            List.of(),
                             true
                     );
         };

@@ -1,6 +1,7 @@
 
 package krxoid.memories.openbackrooms.renderer;
 
+import krxoid.memories.openbackrooms.world.geometry.AreaLight;
 import krxoid.memories.openbackrooms.world.geometry.Mesh;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
@@ -28,6 +29,7 @@ public final class RasterRenderer implements Renderer {
     private final Swapchain swapchain;
     private final Mesh roomGeometry;
     private final Camera camera;
+    private final List<AreaLight> lights;
     private final boolean enableHardwareRayTracing;
 
     private GpuMesh roomMesh;
@@ -65,12 +67,14 @@ public final class RasterRenderer implements Renderer {
             Swapchain swapchain,
             Mesh roomGeometry,
             Camera camera,
+            List<AreaLight> lights,
             boolean enableHardwareRayTracing
     ) {
         this.device = device;
         this.swapchain = swapchain;
         this.roomGeometry = roomGeometry;
         this.camera = camera;
+        this.lights = List.copyOf(lights);
         this.enableHardwareRayTracing = enableHardwareRayTracing;
     }
 
@@ -83,7 +87,8 @@ public final class RasterRenderer implements Renderer {
                     roomGeometry.vertices().size(),
                     roomGeometry.indices().length,
                     roomGeometry.triangleMaterialIndices().length,
-                    roomGeometry.materials().size()
+                    roomGeometry.materials().size(),
+                    1
             );
 
             geometryArena.initializeGpu(device);
@@ -104,6 +109,7 @@ public final class RasterRenderer implements Renderer {
                     device,
                     geometryArena,
                     roomAllocation,
+                    lights,
                     swapchain.width(),
                     swapchain.height()
             );
@@ -1097,14 +1103,14 @@ public final class RasterRenderer implements Renderer {
             rayTracingPresentationPass = null;
         }
 
-        if (geometryArena != null) {
-            geometryArena.close();
-            geometryArena = null;
-        }
-
         if (hardwareRayTracingPass != null) {
             hardwareRayTracingPass.close();
             hardwareRayTracingPass = null;
+        }
+
+        if (geometryArena != null) {
+            geometryArena.close();
+            geometryArena = null;
         }
 
         for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {

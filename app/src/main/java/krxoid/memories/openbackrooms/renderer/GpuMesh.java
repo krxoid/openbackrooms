@@ -193,6 +193,10 @@ public final class GpuMesh implements AutoCloseable {
             return 3;
         }
 
+        if (material.equals(Material.LIGHT_PANEL)) {
+            return 3;
+        }
+
         throw new IllegalArgumentException(
                 "No texture layer assigned to material: " + material
         );

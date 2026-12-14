@@ -16,7 +16,7 @@ import static org.lwjgl.vulkan.KHRRayTracingPipeline.*;
 
 public final class HardwareRayTracingPipeline implements AutoCloseable {
 
-    private static final int SHADER_GROUP_COUNT = 4;
+    private static final int SHADER_GROUP_COUNT = 6;
 
     private final VulkanDevice device;
 
@@ -73,7 +73,7 @@ public final class HardwareRayTracingPipeline implements AutoCloseable {
     private void createDescriptorSetLayout() {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkDescriptorSetLayoutBinding.Buffer bindings =
-                    VkDescriptorSetLayoutBinding.calloc(11, stack);
+                    VkDescriptorSetLayoutBinding.calloc(13, stack);
 
             // 0: Ray tracing output image
             bindings.get(0)
@@ -155,6 +155,20 @@ public final class HardwareRayTracingPipeline implements AutoCloseable {
                     .descriptorCount(1)
                     .stageFlags(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR);
 
+            // 11: Material emission properties
+            bindings.get(11)
+                    .binding(11)
+                    .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .descriptorCount(1)
+                    .stageFlags(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR);
+
+            // 12: Rectangular area lights
+            bindings.get(12)
+                    .binding(12)
+                    .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .descriptorCount(1)
+                    .stageFlags(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR);
+
             VkDescriptorSetLayoutCreateInfo createInfo =
                     VkDescriptorSetLayoutCreateInfo.calloc(stack)
                             .sType$Default()
@@ -216,6 +230,8 @@ public final class HardwareRayTracingPipeline implements AutoCloseable {
         long missModule = VK_NULL_HANDLE;
         long closestHitModule = VK_NULL_HANDLE;
         long shadowMissModule = VK_NULL_HANDLE;
+        long indirectMissModule = VK_NULL_HANDLE;
+        long indirectHitModule = VK_NULL_HANDLE;
 
         try {
             raygenModule = createShaderModule(
@@ -235,6 +251,16 @@ public final class HardwareRayTracingPipeline implements AutoCloseable {
 
             closestHitModule = createShaderModule(
                     "/shaders/closesthit.rchit",
+                    org.lwjgl.util.shaderc.Shaderc.shaderc_glsl_closesthit_shader
+            );
+
+            indirectMissModule = createShaderModule(
+                    "/shaders/indirect_miss.rmiss",
+                    org.lwjgl.util.shaderc.Shaderc.shaderc_glsl_miss_shader
+            );
+
+            indirectHitModule = createShaderModule(
+                    "/shaders/indirect_hit.rchit",
                     org.lwjgl.util.shaderc.Shaderc.shaderc_glsl_closesthit_shader
             );
 
@@ -267,6 +293,18 @@ public final class HardwareRayTracingPipeline implements AutoCloseable {
                         .sType$Default()
                         .stage(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR)
                         .module(closestHitModule)
+                        .pName(stack.UTF8("main"));
+
+                stages.get(4)
+                        .sType$Default()
+                        .stage(VK_SHADER_STAGE_MISS_BIT_KHR)
+                        .module(indirectMissModule)
+                        .pName(stack.UTF8("main"));
+
+                stages.get(5)
+                        .sType$Default()
+                        .stage(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR)
+                        .module(indirectHitModule)
                         .pName(stack.UTF8("main"));
 
                 VkRayTracingShaderGroupCreateInfoKHR.Buffer groups =
@@ -308,6 +346,24 @@ public final class HardwareRayTracingPipeline implements AutoCloseable {
                         .type(VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR)
                         .generalShader(VK_SHADER_UNUSED_KHR)
                         .closestHitShader(3)
+                        .anyHitShader(VK_SHADER_UNUSED_KHR)
+                        .intersectionShader(VK_SHADER_UNUSED_KHR);
+
+                // Group 4: Indirect miss
+                groups.get(4)
+                        .sType$Default()
+                        .type(VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR)
+                        .generalShader(4)
+                        .closestHitShader(VK_SHADER_UNUSED_KHR)
+                        .anyHitShader(VK_SHADER_UNUSED_KHR)
+                        .intersectionShader(VK_SHADER_UNUSED_KHR);
+
+                // Group 5: Indirect closest hit
+                groups.get(5)
+                        .sType$Default()
+                        .type(VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR)
+                        .generalShader(VK_SHADER_UNUSED_KHR)
+                        .closestHitShader(5)
                         .anyHitShader(VK_SHADER_UNUSED_KHR)
                         .intersectionShader(VK_SHADER_UNUSED_KHR);
 
@@ -358,6 +414,22 @@ public final class HardwareRayTracingPipeline implements AutoCloseable {
                 vkDestroyShaderModule(
                         device.device(),
                         closestHitModule,
+                        null
+                );
+            }
+
+            if (indirectMissModule != VK_NULL_HANDLE) {
+                vkDestroyShaderModule(
+                        device.device(),
+                        indirectMissModule,
+                        null
+                );
+            }
+
+            if (indirectHitModule != VK_NULL_HANDLE) {
+                vkDestroyShaderModule(
+                        device.device(),
+                        indirectHitModule,
                         null
                 );
             }
@@ -425,9 +497,9 @@ public final class HardwareRayTracingPipeline implements AutoCloseable {
             }
 
             // Three independently aligned regions:
-            // raygen (1 record), miss (2 records), hit (1 record).
+            // raygen (1 record), miss (3 records), hit (2 records).
             long allocationSize =
-                    stride * 4L + (long) baseAlignment * 3L;
+                    stride * 6L + (long) baseAlignment * 3L;
 
             VkBufferCreateInfo bufferInfo =
                     VkBufferCreateInfo.calloc(stack)
@@ -543,14 +615,14 @@ public final class HardwareRayTracingPipeline implements AutoCloseable {
             );
             long missOffset = missAddress - sbtAddress;
 
-            // Two consecutive miss records: groups 1 and 2.
+            // Three miss records: groups 1, 2 and 4.
             long hitAddress = alignUp(
-                    missAddress + stride * 2L,
+                    missAddress + stride * 3L,
                     baseAlignment
             );
             long hitOffset = hitAddress - sbtAddress;
 
-            long requiredSize = hitOffset + stride;
+            long requiredSize = hitOffset + stride * 2L;
 
             if (requiredSize > requirements.size()) {
                 throw new IllegalStateException(
@@ -596,10 +668,24 @@ public final class HardwareRayTracingPipeline implements AutoCloseable {
                         handleSize
                 );
 
-                // Group 3: closest hit.
+                // Group 4: secondary miss.
+                copyHandle(
+                        handles, handleSize * 4,
+                        destination + missOffset + stride * 2L,
+                        handleSize
+                );
+
+                // Group 3: primary closest hit.
                 copyHandle(
                         handles, handleSize * 3,
                         destination + hitOffset,
+                        handleSize
+                );
+
+                // Group 5: secondary closest hit.
+                copyHandle(
+                        handles, handleSize * 5,
+                        destination + hitOffset + stride,
                         handleSize
                 );
             } finally {
@@ -615,8 +701,8 @@ public final class HardwareRayTracingPipeline implements AutoCloseable {
             hitStride = stride;
 
             raygenSize = stride;
-            missSize = stride * 2L;
-            hitSize = stride;
+            missSize = stride * 3L;
+            hitSize = stride * 2L;
         }
     }
 

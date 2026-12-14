@@ -40,6 +40,13 @@ public record Material(
             0.0f
     );
 
+    public static final Material LIGHT_PANEL = new Material(
+            0.92f, 0.91f, 0.84f,
+            0.25f, 0.0f,
+            1.0f, 0.94f, 0.78f,
+            5.0f
+    );
+
     public Material {
         if (!validColor(red) ||
                 !validColor(green) ||

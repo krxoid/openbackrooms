@@ -1,11 +1,14 @@
 
 package krxoid.memories.openbackrooms.renderer;
 
+import krxoid.memories.openbackrooms.world.geometry.AreaLight;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.*;
 
 import java.nio.ByteBuffer;
 import java.nio.LongBuffer;
+import java.util.List;
 
 import static org.lwjgl.vulkan.KHRAccelerationStructure.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
 import static org.lwjgl.vulkan.KHRRayTracingPipeline.*;
@@ -20,10 +23,12 @@ public final class HardwareRayTracingPass implements AutoCloseable {
     private final GeometryAllocation roomAllocation;
     private final int width;
     private final int height;
+    private final List<AreaLight> lights;
 
     private BottomLevelAccelerationStructure roomBlas;
     private TopLevelAccelerationStructure roomTlas;
     private HardwareRayTracingPipeline pipeline;
+    private GpuBuffer lightBuffer;
 
     private TextureArray albedoTextures;
     private TextureArray normalTextures;
@@ -42,12 +47,14 @@ public final class HardwareRayTracingPass implements AutoCloseable {
             VulkanDevice device,
             GeometryArena geometryArena,
             GeometryAllocation roomAllocation,
+            List<AreaLight> lights,
             int width,
             int height
     ) {
         this.device = device;
         this.geometryArena = geometryArena;
         this.roomAllocation = roomAllocation;
+        this.lights = List.copyOf(lights);
         this.width = width;
         this.height = height;
     }
@@ -69,6 +76,7 @@ public final class HardwareRayTracingPass implements AutoCloseable {
 
             createTextures();
             createOutputs();
+            createLightBuffer();
             createDescriptors();
 
             System.out.println("Hardware RT pass initialized.");
@@ -143,11 +151,11 @@ public final class HardwareRayTracingPass implements AutoCloseable {
 
             poolSizes.get(2)
                     .type(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-                    .descriptorCount(FRAMES_IN_FLIGHT * 4);
+                    .descriptorCount(FRAMES_IN_FLIGHT * 7);
 
             poolSizes.get(3)
                     .type(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
-                    .descriptorCount(FRAMES_IN_FLIGHT * 4);
+                    .descriptorCount(FRAMES_IN_FLIGHT * 7);
 
             VkDescriptorPoolCreateInfo poolInfo =
                     VkDescriptorPoolCreateInfo.calloc(stack)
@@ -253,13 +261,37 @@ public final class HardwareRayTracingPass implements AutoCloseable {
                 VkDescriptorBufferInfo.Buffer materialLayerInfo =
                         VkDescriptorBufferInfo.calloc(1, stack);
 
+                VkDescriptorBufferInfo.Buffer metadataInfo =
+                        VkDescriptorBufferInfo.calloc(1, stack);
+
+                metadataInfo.get(0)
+                        .buffer(geometryArena.metadataBuffer().buffer())
+                        .offset(0)
+                        .range(VK_WHOLE_SIZE);
+
+                VkDescriptorBufferInfo.Buffer emissionInfo =
+                        VkDescriptorBufferInfo.calloc(1, stack);
+
+                emissionInfo.get(0)
+                        .buffer(geometryArena.materialEmissionBuffer().buffer())
+                        .offset(0)
+                        .range(VK_WHOLE_SIZE);
+
+                VkDescriptorBufferInfo.Buffer lightInfo =
+                        VkDescriptorBufferInfo.calloc(1, stack);
+
+                lightInfo.get(0)
+                        .buffer(lightBuffer.buffer())
+                        .offset(0)
+                        .range(VK_WHOLE_SIZE);
+
                 materialLayerInfo.get(0)
                         .buffer(geometryArena.materialLayerBuffer().buffer())
                         .offset(0)
                         .range(VK_WHOLE_SIZE);
 
                 VkWriteDescriptorSet.Buffer writes =
-                        VkWriteDescriptorSet.calloc(10, stack);
+                        VkWriteDescriptorSet.calloc(13, stack);
 
                 writes.get(0)
                         .sType$Default()
@@ -341,9 +373,82 @@ public final class HardwareRayTracingPass implements AutoCloseable {
                         .descriptorType(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
                         .pImageInfo(metallicInfo);
 
+                writes.get(10)
+                        .sType$Default()
+                        .dstSet(descriptorSets[i])
+                        .dstBinding(10)
+                        .descriptorCount(1)
+                        .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                        .pBufferInfo(metadataInfo);
+
+                writes.get(11)
+                        .sType$Default()
+                        .dstSet(descriptorSets[i])
+                        .dstBinding(11)
+                        .descriptorCount(1)
+                        .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                        .pBufferInfo(emissionInfo);
+
+                writes.get(12)
+                        .sType$Default()
+                        .dstSet(descriptorSets[i])
+                        .dstBinding(12)
+                        .descriptorCount(1)
+                        .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                        .pBufferInfo(lightInfo);
+
                 vkUpdateDescriptorSets(device.device(), writes, null);
             }
         }
+    }
+
+    private void createLightBuffer() {
+        int lightCount = lights.size();
+
+        if (lightCount < 0) {
+            throw new IllegalStateException("Invalid area light count");
+        }
+
+        long bufferSize = Math.addExact(
+                16L,
+                Math.multiplyExact(64L, lightCount)
+        );
+
+        ByteBuffer data = MemoryUtil.memAlloc(Math.toIntExact(bufferSize));
+
+        try {
+            // std430 header: uint lightCount + three padding uints.
+            data.putInt(lightCount);
+            data.putInt(0);
+            data.putInt(0);
+            data.putInt(0);
+
+            for (AreaLight light : lights) {
+                putVector4(data, light.position());
+                putVector4(data, light.right());
+                putVector4(data, light.up());
+                putVector4(data, light.radiance());
+            }
+
+            data.flip();
+
+            lightBuffer = new GpuBuffer(device);
+            lightBuffer.create(
+                    bufferSize,
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                    null
+            );
+            lightBuffer.upload(0, data);
+        } finally {
+            MemoryUtil.memFree(data);
+        }
+    }
+
+    private static void putVector4(ByteBuffer buffer, org.joml.Vector3f vector) {
+        buffer.putFloat(vector.x);
+        buffer.putFloat(vector.y);
+        buffer.putFloat(vector.z);
+        buffer.putFloat(0.0f);
     }
 
     public void record(
@@ -552,6 +657,11 @@ public final class HardwareRayTracingPass implements AutoCloseable {
         }
 
         descriptorSets = new long[0];
+
+        if (lightBuffer != null) {
+            lightBuffer.close();
+            lightBuffer = null;
+        }
 
         if (albedoTextures != null) {
             albedoTextures.close();

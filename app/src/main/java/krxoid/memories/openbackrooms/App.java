@@ -7,11 +7,16 @@ import krxoid.memories.openbackrooms.world.RegionCoordinate;
 import krxoid.memories.openbackrooms.world.World;
 import krxoid.memories.openbackrooms.world.WorldConfig;
 import krxoid.memories.openbackrooms.world.generation.TerrainGenerator;
+import krxoid.memories.openbackrooms.world.generation.GeneratedChunk;
 import krxoid.memories.openbackrooms.world.geometry.*;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.glfw.GLFWCursorPosCallback;
 import org.lwjgl.glfw.GLFWErrorCallback;
 import org.lwjgl.system.MemoryStack;
+import org.joml.Vector3f;
+
+import java.util.ArrayList;
+import java.util.List;
 
 import java.nio.IntBuffer;
 
@@ -49,21 +54,45 @@ public final class App {
         long window = 0;
         boolean glfwInitialized = false;
 
-        World world = new World(
-                new WorldConfig(12345L, 240.0, 16)
+        WorldConfig worldConfig = new WorldConfig(
+                12345L,
+                240.0,
+                16
         );
 
+        World world = new World(worldConfig);
+
         MeshBuilder worldMesh = new MeshBuilder();
+        List<AreaLight> worldLights = new ArrayList<>();
 
         for (int z = 0; z < 3; z++) {
             for (int x = 0; x < 3; x++) {
-                Mesh chunkMesh = TerrainGenerator.generate(
+                GeneratedChunk generated = TerrainGenerator.generateChunk(
                         world,
                         new RegionCoordinate(0, 0, 0),
                         new ChunkCoordinate(x, 0, z)
                 );
 
-                appendMesh(worldMesh, chunkMesh);
+                float offsetX = (float) (x * worldConfig.chunkSize());
+                float offsetZ = (float) (z * worldConfig.chunkSize());
+
+                appendMesh(
+                        worldMesh,
+                        generated.mesh(),
+                        offsetX,
+                        offsetZ
+                );
+
+                for (AreaLight light : generated.lights()) {
+                    worldLights.add(new AreaLight(
+                            new Vector3f(light.position()).add(
+                                    offsetX, 0.0f, offsetZ
+                            ),
+                            light.right(),
+                            light.up(),
+                            light.radiance()
+                    ));
+                }
             }
         }
 
@@ -177,6 +206,7 @@ public final class App {
                     swapchain,
                     room,
                     camera,
+                    worldLights,
                     !rasterMode
             );
 
@@ -343,6 +373,7 @@ public final class App {
                             swapchain,
                             room,
                             camera,
+                            worldLights,
                             !rasterMode
                     );
 
@@ -389,7 +420,9 @@ public final class App {
 
     private static void appendMesh(
             MeshBuilder target,
-            Mesh source
+            Mesh source,
+            float offsetX,
+            float offsetZ
     ) {
         int offset = target.vertexCount();
 
@@ -398,8 +431,12 @@ public final class App {
         }
 
         for (Vertex vertex : source.vertices()) {
+            Vector3f translatedPosition = new Vector3f(
+                    vertex.position()
+            ).add(offsetX, 0.0f, offsetZ);
+
             target.vertex(
-                    vertex.position(),
+                    translatedPosition,
                     vertex.normal(),
                     vertex.texCoord()
             );

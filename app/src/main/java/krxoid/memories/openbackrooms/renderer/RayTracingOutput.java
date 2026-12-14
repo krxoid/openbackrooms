@@ -10,7 +10,7 @@ import static org.lwjgl.vulkan.VK10.*;
 
 public final class RayTracingOutput implements AutoCloseable {
 
-    private static final int FORMAT = VK_FORMAT_R8G8B8A8_UNORM;
+    private static final int FORMAT = VK_FORMAT_R16G16B16A16_SFLOAT;
 
     private final VulkanDevice device;
     private final int width;
@@ -41,10 +41,14 @@ public final class RayTracingOutput implements AutoCloseable {
                     formatProperties
             );
 
+            int requiredFeatures =
+                    VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
+                            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+
             if ((formatProperties.optimalTilingFeatures()
-                    & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) == 0) {
+                    & requiredFeatures) != requiredFeatures) {
                 throw new IllegalStateException(
-                        "RGBA8 does not support optimal-tiled storage images"
+                        "RGBA16F must support optimal-tiled storage and sampled images"
                 );
             }
 
@@ -77,7 +81,7 @@ public final class RayTracingOutput implements AutoCloseable {
                             null,
                             pointer
                     ),
-                    "Creating RT output image"
+                    "Creating HDR RT output image"
             );
 
             image = pointer.get(0);
@@ -118,7 +122,7 @@ public final class RayTracingOutput implements AutoCloseable {
 
             if (memoryType < 0) {
                 throw new IllegalStateException(
-                        "No compatible device-local RT image memory"
+                        "No compatible device-local HDR image memory"
                 );
             }
 
@@ -135,7 +139,7 @@ public final class RayTracingOutput implements AutoCloseable {
                             null,
                             pointer
                     ),
-                    "Allocating RT output image memory"
+                    "Allocating HDR RT output image memory"
             );
 
             memory = pointer.get(0);
@@ -147,7 +151,7 @@ public final class RayTracingOutput implements AutoCloseable {
                             memory,
                             0
                     ),
-                    "Binding RT output image memory"
+                    "Binding HDR RT output image memory"
             );
 
             VkImageViewCreateInfo viewInfo =
@@ -171,7 +175,7 @@ public final class RayTracingOutput implements AutoCloseable {
                             null,
                             pointer
                     ),
-                    "Creating RT output image view"
+                    "Creating HDR RT output image view"
             );
 
             view = pointer.get(0);
