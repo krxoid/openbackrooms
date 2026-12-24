@@ -10,7 +10,7 @@ import static org.lwjgl.vulkan.VK10.*;
 
 public final class RayTracingOutput implements AutoCloseable {
 
-    private static final int FORMAT = VK_FORMAT_R16G16B16A16_SFLOAT;
+    private static final int FORMAT = VK_FORMAT_R32G32B32A32_SFLOAT;
 
     private final VulkanDevice device;
     private final int width;
@@ -48,7 +48,7 @@ public final class RayTracingOutput implements AutoCloseable {
             if ((formatProperties.optimalTilingFeatures()
                     & requiredFeatures) != requiredFeatures) {
                 throw new IllegalStateException(
-                        "RGBA16F must support optimal-tiled storage and sampled images"
+                        "RGBA32F must support optimal-tiled storage and sampled images"
                 );
             }
 

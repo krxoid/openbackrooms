@@ -837,22 +837,6 @@ public final class RasterRenderer implements Renderer {
                                     renderFinished[index]
                             ));
 
-            System.out.println(
-                    "Submit wait count: " + submitInfo.waitSemaphoreCount()
-            );
-            System.out.println(
-                    "Submit wait semaphore: " +
-                            submitInfo.pWaitSemaphores().get(0)
-            );
-            System.out.println(
-                    "Expected acquire semaphore: " +
-                            imageAvailable[currentFrame]
-            );
-            System.out.println(
-                    "Submit wait stage: " +
-                            submitInfo.pWaitDstStageMask().get(0)
-            );
-
             check(
                     vkQueueSubmit(
                             device.graphicsQueue(),

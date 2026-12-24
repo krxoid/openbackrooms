@@ -1,56 +1,461 @@
-
 #version 460
 #extension GL_EXT_ray_tracing : require
 
-layout(set = 0, binding = 0, rgba16f) uniform image2D outputImage;
+struct Payload {
+    // xyz: path throughput, w: bounce depth.
+    vec4 throughputAndDepth;
+    // xyz: radiance contribution of this segment, w: RNG seed bits.
+    vec4 radianceAndSeed;
+    // xyz: next bounce ray origin, w: 1 when the path ends.
+    vec4 nextOriginAndStop;
+    // xyz: next bounce direction, w: primary hit distance (depth 0 only).
+    vec4 nextDirection;
+};
+
+layout(set = 0, binding = 0, rgba32f) uniform image2D outputImage;
+layout(set = 0, binding = 13, rgba32f) uniform readonly image2D historyImage;
 layout(set = 0, binding = 1) uniform accelerationStructureEXT scene;
 
-layout(location = 0) rayPayloadEXT vec3 hitColor;
+layout(location = 0) rayPayloadEXT Payload payload;
 
 layout(push_constant) uniform CameraData {
     vec4 position;
     vec4 front;
     vec4 right;
     vec4 up;
+    // x: aspect, y: tan half vertical FOV,
+    // z: radians per pixel (vertical), w: reserved.
     vec4 lens;
+    // x: first 1-based sample index, y: samples this frame,
+    // z: 1 when history must be ignored, w: reserved.
+    uvec4 frame;
+
+    // Previous frame's camera, used to reproject the accumulation history.
+    vec4 previousPosition;
+    vec4 previousFront;
+    vec4 previousRight;
+    vec4 previousUp;
+    vec4 previousLens;
 } camera;
 
+const uint MAX_BOUNCES = 3u;
+const float MAX_SAMPLE = 64.0;
+// The scene geometry and lights are static, so world-space reprojection
+// remains valid while the camera moves. Keep a long history for moving
+// frames too; depth rejection and coverage scaling discard disoccluded
+// regions, while cubic reprojection avoids cumulative bilinear softening.
+const float MOVING_HISTORY_CAP = 1023.0;
+const int STATIC_DEPTH_TOLERANCE = 8;
+// Reprojection spans more than one previous texel on oblique surfaces, so
+// allow for the neighbour depth slope while still rejecting real depth jumps.
+const int MOVING_DEPTH_TOLERANCE = 16;
+const int SAMPLE_BITS = 10;
+const uint SAMPLE_MASK = 1023u;
+const uint MAX_HISTORY_SAMPLES = 1023u;
+const uint MAX_DEPTH_CODE = 16383u;
+
+uint hashSeed(uint x, uint y, uint z) {
+    uint state = x * 1973u + y * 9277u + z * 26699u;
+    state ^= state >> 16;
+    state *= 0x7feb352du;
+    state ^= state >> 15;
+    state *= 0x846ca68bu;
+    state ^= state >> 16;
+    return state;
+}
+
+uint pcg(inout uint state) {
+    state = state * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state)
+              * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float random(inout uint state) {
+    return float(pcg(state)) * (1.0 / 4294967296.0);
+}
+
+vec3 tracePath(
+    vec3 rayOrigin,
+    vec3 rayDirection,
+    inout uint rng,
+    out float primaryHitDistance
+) {
+    vec3 throughput = vec3(1.0);
+    vec3 radiance = vec3(0.0);
+    primaryHitDistance = 0.0;
+
+    for (uint bounce = 0u; bounce <= MAX_BOUNCES; bounce++) {
+        payload.throughputAndDepth = vec4(throughput, float(bounce));
+        payload.radianceAndSeed = vec4(0.0, 0.0, 0.0, uintBitsToFloat(rng));
+        payload.nextOriginAndStop = vec4(0.0);
+        payload.nextDirection = vec4(0.0);
+
+        traceRayEXT(
+            scene,
+            gl_RayFlagsOpaqueEXT,
+            0xFF,
+            0,
+            0,
+            0,
+            rayOrigin,
+            0.001,
+            rayDirection,
+            1000.0,
+            0
+        );
+
+        if (bounce == 0u) {
+            primaryHitDistance = payload.nextDirection.w;
+        }
+
+        radiance += payload.radianceAndSeed.xyz;
+        rng = floatBitsToUint(payload.radianceAndSeed.w);
+
+        if (payload.nextOriginAndStop.w > 0.5) {
+            break;
+        }
+
+        throughput = payload.throughputAndDepth.xyz;
+        rayOrigin = payload.nextOriginAndStop.xyz;
+        rayDirection = payload.nextDirection.xyz;
+    }
+
+    return max(radiance, vec3(0.0));
+}
+
+bool reprojectHistory(
+    vec3 primaryRayDirection,
+    float primaryHitDistance,
+    vec2 launchSize,
+    out vec2 previousUv,
+    out float expectedPreviousDepth
+) {
+    previousUv = vec2(-1.0);
+    expectedPreviousDepth = -1.0;
+
+    vec3 relative;
+    if (primaryHitDistance > 0.0) {
+        vec3 worldPosition = camera.position.xyz
+                           + primaryRayDirection * primaryHitDistance;
+        relative = worldPosition - camera.previousPosition.xyz;
+    } else {
+        // A missed primary ray is at infinity; project its direction only.
+        relative = primaryRayDirection;
+    }
+
+    float viewZ = dot(relative, camera.previousFront.xyz);
+    if (viewZ <= 0.0001) {
+        return false;
+    }
+
+    float previousAspect = camera.previousLens.x;
+    float previousTanHalfFov = camera.previousLens.y;
+
+    float ndcX = dot(relative, camera.previousRight.xyz) /
+        (viewZ * previousAspect * previousTanHalfFov);
+    float ndcY = -dot(relative, camera.previousUp.xyz) /
+        (viewZ * previousTanHalfFov);
+
+    previousUv = vec2(ndcX, ndcY) * 0.5 + 0.5;
+    expectedPreviousDepth = primaryHitDistance > 0.0
+        ? length(relative)
+        : 0.0;
+
+    return all(greaterThanEqual(previousUv, vec2(0.0))) &&
+           all(lessThanEqual(previousUv, vec2(1.0)));
+}
+
+uint encodeDepth(float distance) {
+    if (distance <= 0.0) {
+        return 0u;
+    }
+
+    // 0 = missed/no surface. Remaining values are a 14-bit logarithmic
+    // depth code covering roughly 6 cm to 1024 m. With the 8-code
+    // rejection tolerance this is about 0.5% of depth, while leaving
+    // 10 bits for long, clean temporal accumulation.
+    float logDepth = log2(max(distance, 0.0625));
+    float normalized = clamp((logDepth + 4.0) / 14.0, 0.0, 1.0);
+    return 1u + uint(round(normalized * 16382.0));
+}
+
+float encodeHistory(float primaryHitDistance, int samples) {
+    uint depthCode = min(encodeDepth(primaryHitDistance), MAX_DEPTH_CODE);
+    // RGBA32F alpha stores every integer up to 2^24 exactly. Pack 14
+    // depth bits and 10 sample-count bits into one exact integer.
+    uint packed = (depthCode << SAMPLE_BITS) |
+        uint(clamp(samples, 0, int(MAX_HISTORY_SAMPLES)));
+    return float(packed);
+}
+
+float cubicWeight(float x) {
+    x = abs(x);
+
+    if (x <= 1.0) {
+        return 1.5 * x * x * x - 2.5 * x * x + 1.0;
+    }
+    if (x < 2.0) {
+        return -0.5 * x * x * x + 2.5 * x * x - 4.0 * x + 2.0;
+    }
+    return 0.0;
+}
+
+vec3 sampleHistory(
+    vec2 previousUv,
+    float expectedPreviousDepth,
+    vec2 launchSize,
+    int depthTolerance,
+    out float coverage,
+    out float previousSamples
+) {
+    vec2 coordinate = previousUv * launchSize - 0.5;
+    vec2 baseCoordinate = floor(coordinate);
+    vec2 fraction = coordinate - baseCoordinate;
+    ivec2 base = ivec2(baseCoordinate);
+    ivec2 maximumPixel = ivec2(launchSize) - 1;
+
+    vec3 color = vec3(0.0);
+    float weightedSamples = 0.0;
+    float totalWeight = 0.0;
+    float positiveWeight = 0.0;
+    float positiveTotal = 0.0;
+    vec3 minimumColor = vec3(1.0e20);
+    vec3 maximumColor = vec3(0.0);
+    bool hasSample = false;
+    coverage = 0.0;
+    previousSamples = 0.0;
+
+    uint expectedCode = expectedPreviousDepth > 0.0
+        ? encodeDepth(expectedPreviousDepth)
+        : 0u;
+
+    // Catmull-Rom avoids the cumulative blur caused by repeatedly
+    // resampling accumulated history with a bilinear kernel while moving.
+    for (int y = -1; y <= 2; y++) {
+        float weightY = cubicWeight(float(y) - fraction.y);
+
+        for (int x = -1; x <= 2; x++) {
+            float weightX = cubicWeight(float(x) - fraction.x);
+            float weight = weightX * weightY;
+
+            if (abs(weight) <= 1.0e-8) {
+                continue;
+            }
+
+            positiveTotal += max(weight, 0.0);
+
+            ivec2 pixel = clamp(
+                base + ivec2(x, y),
+                ivec2(0),
+                maximumPixel
+            );
+
+            vec4 history = imageLoad(historyImage, pixel);
+            uint packed = uint(round(history.a));
+            uint depthCode = packed >> SAMPLE_BITS;
+            uint storedSamples = packed & SAMPLE_MASK;
+
+            bool valid;
+            if (expectedCode > 0u) {
+                valid = depthCode > 0u &&
+                    abs(int(depthCode) - int(expectedCode)) <=
+                        depthTolerance;
+            } else {
+                valid = depthCode == 0u;
+            }
+
+            if (!valid) {
+                continue;
+            }
+
+            color += history.rgb * weight;
+            weightedSamples += float(storedSamples) * weight;
+            totalWeight += weight;
+            positiveWeight += max(weight, 0.0);
+            minimumColor = min(minimumColor, history.rgb);
+            maximumColor = max(maximumColor, history.rgb);
+            hasSample = true;
+        }
+    }
+
+    if (positiveTotal > 0.0) {
+        coverage = clamp(positiveWeight / positiveTotal, 0.0, 1.0);
+    }
+
+    if (!hasSample || totalWeight <= 1.0e-4) {
+        return vec3(0.0);
+    }
+
+    previousSamples = max(weightedSamples / totalWeight, 0.0);
+    vec3 result = color / totalWeight;
+
+    // Prevent negative-lobe ringing at high-contrast edges.
+    return clamp(result, minimumColor, maximumColor);
+}
+
 void main() {
-    vec2 pixel = vec2(gl_LaunchIDEXT.xy);
+    ivec2 pixelCoord = ivec2(gl_LaunchIDEXT.xy);
+    vec2 pixel = vec2(pixelCoord);
     vec2 size = vec2(gl_LaunchSizeEXT.xy);
 
-    vec2 uv = (pixel + vec2(0.5)) / size;
-    vec2 screen = uv * 2.0 - 1.0;
+    uint firstSample = camera.frame.x;
+    uint samplesPerFrame = max(camera.frame.y, 1u);
+    uint resetHistory = camera.frame.z;
 
     float aspect = camera.lens.x;
     float tanHalfFov = camera.lens.y;
 
-    vec3 direction = normalize(
-        camera.front.xyz +
-        camera.right.xyz * screen.x * aspect * tanHalfFov +
-        camera.up.xyz * -screen.y * tanHalfFov
-    );
+    vec3 sampleSum = vec3(0.0);
+    vec3 primaryRayDirection = vec3(0.0, 0.0, -1.0);
+    float primaryHitDistance = 0.0;
 
-    hitColor = vec3(0.0);
+    for (uint localSample = 0u;
+         localSample < samplesPerFrame;
+         localSample++) {
 
-    traceRayEXT(
-        scene,
-        gl_RayFlagsOpaqueEXT |
-        gl_RayFlagsCullBackFacingTrianglesEXT,
-        0xFF,
-        0,
-        0,
-        0,
-        camera.position.xyz,
-        0.001,
-        direction,
-        1000.0,
-        0
-    );
+        uint sampleIndex = firstSample + localSample;
 
+        uint rng = hashSeed(
+            uint(pixelCoord.x),
+            uint(pixelCoord.y),
+            sampleIndex
+        );
+
+        vec2 jitter = vec2(random(rng), random(rng));
+        vec2 uv = (pixel + jitter) / size;
+        vec2 screen = uv * 2.0 - 1.0;
+
+        vec3 rayOrigin = camera.position.xyz;
+        vec3 rayDirection = normalize(
+            camera.front.xyz +
+            camera.right.xyz * screen.x * aspect * tanHalfFov +
+            camera.up.xyz * -screen.y * tanHalfFov
+        );
+
+        vec3 sampleRadiance = tracePath(
+            rayOrigin,
+            rayDirection,
+            rng,
+            primaryHitDistance
+        );
+        primaryRayDirection = rayDirection;
+
+        // Clamp rare fireflies from very small light-selection probabilities.
+        float peak = max(
+            sampleRadiance.r,
+            max(sampleRadiance.g, sampleRadiance.b)
+        );
+        if (peak > MAX_SAMPLE) {
+            sampleRadiance *= MAX_SAMPLE / peak;
+        }
+
+        sampleSum += sampleRadiance;
+    }
+
+    vec3 currentSample = sampleSum / float(samplesPerFrame);
+    vec3 accumulated = currentSample;
+    int outputHistorySamples = int(samplesPerFrame);
+
+    if (resetHistory == 0u) {
+        if (camera.frame.w == 0u) {
+            // Stationary camera: the same pixel's history is the exact
+            // sample history. Avoid bilinear cross-pixel blending so the
+            // image converges cleanly instead of slowly smearing jitter.
+            vec4 history = imageLoad(historyImage, pixelCoord);
+            uint packed = uint(round(history.a));
+            uint depthCode = packed >> SAMPLE_BITS;
+            uint storedSamples = packed & SAMPLE_MASK;
+            uint currentCode = encodeDepth(primaryHitDistance);
+            bool valid = currentCode > 0u
+                ? depthCode > 0u &&
+                    abs(int(depthCode) - int(currentCode)) <=
+                        STATIC_DEPTH_TOLERANCE
+                : depthCode == 0u;
+
+            if (valid) {
+                float currentSamples = float(samplesPerFrame);
+                float weight = currentSamples /
+                    (float(storedSamples) + currentSamples);
+
+                accumulated = mix(
+                    max(history.rgb, vec3(0.0)),
+                    currentSample,
+                    weight
+                );
+
+                outputHistorySamples = min(
+                    int(MAX_HISTORY_SAMPLES),
+                    int(storedSamples) + int(samplesPerFrame)
+                );
+            }
+        } else {
+            vec2 previousUv;
+            float expectedPreviousDepth;
+
+            if (reprojectHistory(
+                primaryRayDirection,
+                primaryHitDistance,
+                size,
+                previousUv,
+                expectedPreviousDepth
+            )) {
+                float coverage;
+                float previousSamples;
+
+                vec3 history = sampleHistory(
+                    previousUv,
+                    expectedPreviousDepth,
+                    size,
+                    MOVING_DEPTH_TOLERANCE,
+                    coverage,
+                    previousSamples
+                );
+
+                if (coverage > 0.001) {
+                    // Partial bilinear coverage means part of the history
+                    // footprint hit a disoccluded or mismatched surface, so
+                    // discount its effective sample count.
+                    float effectivePreviousSamples =
+                        previousSamples * coverage;
+
+                    // Reprojection is world-space and depth-rejected, so
+                    // moving frames can still accumulate a useful window.
+                    // Cap it well below the static limit while coverage
+                    // scaling discards newly disoccluded pixels.
+                    effectivePreviousSamples = min(
+                        effectivePreviousSamples,
+                        MOVING_HISTORY_CAP
+                    );
+
+                    float currentSamples = float(samplesPerFrame);
+                    float weight = currentSamples /
+                        (effectivePreviousSamples + currentSamples);
+
+                    accumulated = mix(
+                        max(history, vec3(0.0)),
+                        currentSample,
+                        weight
+                    );
+
+                    outputHistorySamples = min(
+                        int(MAX_HISTORY_SAMPLES),
+                        int(round(effectivePreviousSamples)) +
+                            int(samplesPerFrame)
+                    );
+                }
+            }
+        }
+    }
+
+    // Alpha packs primary depth (for disocclusion rejection) and the
+    // per-pixel history sample count (for adaptive temporal blending).
     imageStore(
         outputImage,
-        ivec2(gl_LaunchIDEXT.xy),
-        vec4(hitColor, 1.0)
+        pixelCoord,
+        vec4(
+            max(accumulated, vec3(0.0)),
+            encodeHistory(primaryHitDistance, outputHistorySamples)
+        )
     );
 }

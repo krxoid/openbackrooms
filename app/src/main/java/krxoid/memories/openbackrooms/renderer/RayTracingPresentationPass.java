@@ -170,7 +170,7 @@ public final class RayTracingPresentationPass implements AutoCloseable {
                         .sampler(sampler)
                         .imageView(rayTracingPass.outputView(i))
                         .imageLayout(
-                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                VK_IMAGE_LAYOUT_GENERAL
                         );
 
                 VkWriteDescriptorSet.Buffer write =

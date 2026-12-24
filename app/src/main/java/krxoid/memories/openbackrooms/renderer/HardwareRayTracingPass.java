@@ -17,6 +17,7 @@ import static org.lwjgl.vulkan.VK10.*;
 public final class HardwareRayTracingPass implements AutoCloseable {
 
     private static final int FRAMES_IN_FLIGHT = 2;
+    private static final int MOVING_SAMPLES_PER_FRAME = 1;
 
     private final VulkanDevice device;
     private final GeometryArena geometryArena;
@@ -29,6 +30,7 @@ public final class HardwareRayTracingPass implements AutoCloseable {
     private TopLevelAccelerationStructure roomTlas;
     private HardwareRayTracingPipeline pipeline;
     private GpuBuffer lightBuffer;
+    private GpuBuffer lightGridBuffer;
 
     private TextureArray albedoTextures;
     private TextureArray normalTextures;
@@ -42,6 +44,9 @@ public final class HardwareRayTracingPass implements AutoCloseable {
 
     private final boolean[] outputInitialized =
             new boolean[FRAMES_IN_FLIGHT];
+
+    private int sampleSequence;
+    private float[] previousCameraState;
 
     public HardwareRayTracingPass(
             VulkanDevice device,
@@ -77,6 +82,7 @@ public final class HardwareRayTracingPass implements AutoCloseable {
             createTextures();
             createOutputs();
             createLightBuffer();
+            createLightGridBuffer();
             createDescriptors();
 
             System.out.println("Hardware RT pass initialized.");
@@ -143,7 +149,7 @@ public final class HardwareRayTracingPass implements AutoCloseable {
 
             poolSizes.get(0)
                     .type(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
-                    .descriptorCount(FRAMES_IN_FLIGHT);
+                    .descriptorCount(FRAMES_IN_FLIGHT * 2);
 
             poolSizes.get(1)
                     .type(VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
@@ -151,11 +157,11 @@ public final class HardwareRayTracingPass implements AutoCloseable {
 
             poolSizes.get(2)
                     .type(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-                    .descriptorCount(FRAMES_IN_FLIGHT * 7);
+                    .descriptorCount(FRAMES_IN_FLIGHT * 8);
 
             poolSizes.get(3)
                     .type(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
-                    .descriptorCount(FRAMES_IN_FLIGHT * 7);
+                    .descriptorCount(FRAMES_IN_FLIGHT * 4);
 
             VkDescriptorPoolCreateInfo poolInfo =
                     VkDescriptorPoolCreateInfo.calloc(stack)
@@ -206,6 +212,16 @@ public final class HardwareRayTracingPass implements AutoCloseable {
 
                 outputInfo.get(0)
                         .imageView(outputs[i].view())
+                        .imageLayout(VK_IMAGE_LAYOUT_GENERAL);
+
+                // Binding 13: Previous accumulated image.
+                VkDescriptorImageInfo.Buffer historyInfo =
+                        VkDescriptorImageInfo.calloc(1, stack);
+
+                int historyFrame = 1 - i;
+
+                historyInfo.get(0)
+                        .imageView(outputs[historyFrame].view())
                         .imageLayout(VK_IMAGE_LAYOUT_GENERAL);
 
                 // Bindings 6-9: PBR texture arrays.
@@ -285,13 +301,21 @@ public final class HardwareRayTracingPass implements AutoCloseable {
                         .offset(0)
                         .range(VK_WHOLE_SIZE);
 
+                VkDescriptorBufferInfo.Buffer lightGridInfo =
+                        VkDescriptorBufferInfo.calloc(1, stack);
+
+                lightGridInfo.get(0)
+                        .buffer(lightGridBuffer.buffer())
+                        .offset(0)
+                        .range(VK_WHOLE_SIZE);
+
                 materialLayerInfo.get(0)
                         .buffer(geometryArena.materialLayerBuffer().buffer())
                         .offset(0)
                         .range(VK_WHOLE_SIZE);
 
                 VkWriteDescriptorSet.Buffer writes =
-                        VkWriteDescriptorSet.calloc(13, stack);
+                        VkWriteDescriptorSet.calloc(15, stack);
 
                 writes.get(0)
                         .sType$Default()
@@ -397,6 +421,22 @@ public final class HardwareRayTracingPass implements AutoCloseable {
                         .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
                         .pBufferInfo(lightInfo);
 
+                writes.get(13)
+                        .sType$Default()
+                        .dstSet(descriptorSets[i])
+                        .dstBinding(13)
+                        .descriptorCount(1)
+                        .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                        .pImageInfo(historyInfo);
+
+                writes.get(14)
+                        .sType$Default()
+                        .dstSet(descriptorSets[i])
+                        .dstBinding(14)
+                        .descriptorCount(1)
+                        .descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                        .pBufferInfo(lightGridInfo);
+
                 vkUpdateDescriptorSets(device.device(), writes, null);
             }
         }
@@ -411,7 +451,7 @@ public final class HardwareRayTracingPass implements AutoCloseable {
 
         long bufferSize = Math.addExact(
                 16L,
-                Math.multiplyExact(64L, lightCount)
+                Math.multiplyExact(80L, lightCount)
         );
 
         ByteBuffer data = MemoryUtil.memAlloc(Math.toIntExact(bufferSize));
@@ -427,7 +467,26 @@ public final class HardwareRayTracingPass implements AutoCloseable {
                 putVector4(data, light.position());
                 putVector4(data, light.right());
                 putVector4(data, light.up());
-                putVector4(data, light.radiance());
+
+                float luminance =
+                        light.radiance().x * 0.2126f +
+                        light.radiance().y * 0.7152f +
+                        light.radiance().z * 0.0722f;
+                putVector4(data, light.radiance(), luminance);
+
+                var normal = new org.joml.Vector3f(light.right())
+                        .cross(light.up());
+                float normalLength = normal.length();
+                if (normalLength > 1e-6f) {
+                    normal.div(normalLength);
+                } else {
+                    normal.set(0.0f, -1.0f, 0.0f);
+                }
+
+                float area = 4.0f
+                        * light.right().length()
+                        * light.up().length();
+                putVector4(data, normal, area);
             }
 
             data.flip();
@@ -445,10 +504,186 @@ public final class HardwareRayTracingPass implements AutoCloseable {
     }
 
     private static void putVector4(ByteBuffer buffer, org.joml.Vector3f vector) {
+        putVector4(buffer, vector, 0.0f);
+    }
+
+    private static void putVector4(
+            ByteBuffer buffer,
+            org.joml.Vector3f vector,
+            float w
+    ) {
         buffer.putFloat(vector.x);
         buffer.putFloat(vector.y);
         buffer.putFloat(vector.z);
-        buffer.putFloat(0.0f);
+        buffer.putFloat(w);
+    }
+
+    private void createLightGridBuffer() {
+        final float cellSize = 2.0f;
+        int lightCount = lights.size();
+
+        float minX = 0.0f;
+        float minZ = 0.0f;
+        float maxX = 0.0f;
+        float maxZ = 0.0f;
+
+        if (lightCount > 0) {
+            minX = Float.POSITIVE_INFINITY;
+            minZ = Float.POSITIVE_INFINITY;
+            maxX = Float.NEGATIVE_INFINITY;
+            maxZ = Float.NEGATIVE_INFINITY;
+
+            for (AreaLight light : lights) {
+                minX = Math.min(minX, light.position().x);
+                minZ = Math.min(minZ, light.position().z);
+                maxX = Math.max(maxX, light.position().x);
+                maxZ = Math.max(maxZ, light.position().z);
+            }
+
+            minX -= 0.01f;
+            minZ -= 0.01f;
+            maxX += 0.01f;
+            maxZ += 0.01f;
+        }
+
+        float inverseCellSize = 1.0f / cellSize;
+        int cellsX = 1;
+        int cellsZ = 1;
+
+        if (lightCount > 0) {
+            cellsX = Math.max(
+                    1,
+                    (int) Math.ceil((maxX - minX) * inverseCellSize)
+            );
+            cellsZ = Math.max(
+                    1,
+                    (int) Math.ceil((maxZ - minZ) * inverseCellSize)
+            );
+        }
+
+        int cellCount = Math.multiplyExact(cellsX, cellsZ);
+        int[] cellLightCounts = new int[cellCount];
+        int[] lightCells = new int[lightCount];
+
+        for (int i = 0; i < lightCount; i++) {
+            var position = lights.get(i).position();
+            int cellX = Math.clamp(
+                    (int) Math.floor((position.x - minX) * inverseCellSize),
+                    0,
+                    cellsX - 1
+            );
+            int cellZ = Math.clamp(
+                    (int) Math.floor((position.z - minZ) * inverseCellSize),
+                    0,
+                    cellsZ - 1
+            );
+            int cell = cellZ * cellsX + cellX;
+            lightCells[i] = cell;
+            cellLightCounts[cell]++;
+        }
+
+        int[] cellOffsets = new int[cellCount + 1];
+
+        for (int cell = 0; cell < cellCount; cell++) {
+            cellOffsets[cell + 1] = cellOffsets[cell] + cellLightCounts[cell];
+        }
+
+        int[] cursors = cellOffsets.clone();
+        int[] lightEntries = new int[lightCount];
+
+        for (int i = 0; i < lightCount; i++) {
+            int cell = lightCells[i];
+            lightEntries[cursors[cell]++] = i;
+        }
+
+        int headerSize = 8;
+        long bufferSize = 4L * (
+                headerSize + cellCount + 1L + lightCount
+        );
+        ByteBuffer data = MemoryUtil.memAlloc(Math.toIntExact(bufferSize));
+
+        try {
+            data.putInt(cellsX);
+            data.putInt(cellsZ);
+            data.putInt(Float.floatToRawIntBits(minX));
+            data.putInt(Float.floatToRawIntBits(minZ));
+            data.putInt(Float.floatToRawIntBits(inverseCellSize));
+            data.putInt(0);
+            data.putInt(0);
+            data.putInt(0);
+
+            for (int offset : cellOffsets) {
+                data.putInt(offset);
+            }
+
+            for (int entry : lightEntries) {
+                data.putInt(entry);
+            }
+
+            data.flip();
+
+            lightGridBuffer = new GpuBuffer(device);
+            lightGridBuffer.create(
+                    bufferSize,
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                    null
+            );
+            lightGridBuffer.upload(0, data);
+        } finally {
+            MemoryUtil.memFree(data);
+        }
+    }
+
+    private static float[] captureCameraState(Camera camera, float aspect) {
+        var position = camera.position();
+        var front = camera.front();
+        var right = camera.right();
+        var up = camera.up();
+
+        return new float[] {
+                position.x, position.y, position.z,
+                front.x, front.y, front.z,
+                right.x, right.y, right.z,
+                up.x, up.y, up.z,
+                aspect
+        };
+    }
+
+    private static boolean cameraStateDiffers(
+            float[] state,
+            float[] previousState
+    ) {
+        for (int i = 0; i < state.length; i++) {
+            if (Math.abs(state[i] - previousState[i]) > 1e-4f) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static boolean shouldResetHistory(
+            float[] state,
+            float[] previousState
+    ) {
+        float dx = state[0] - previousState[0];
+        float dy = state[1] - previousState[1];
+        float dz = state[2] - previousState[2];
+
+        if (dx * dx + dy * dy + dz * dz > 16.0f) {
+            return true;
+        }
+
+        float frontDot =
+                state[3] * previousState[3] +
+                state[4] * previousState[4] +
+                state[5] * previousState[5];
+
+        if (frontDot < 0.0f) {
+            return true;
+        }
+
+        return Math.abs(state[12] - previousState[12]) > 1e-4f;
     }
 
     public void record(
@@ -462,47 +697,74 @@ public final class HardwareRayTracingPass implements AutoCloseable {
         }
 
         RayTracingOutput output = outputs[frame];
-        boolean initialized = outputInitialized[frame];
+        RayTracingOutput history = outputs[1 - frame];
 
-        VkImageMemoryBarrier.Buffer barrier =
-                VkImageMemoryBarrier.calloc(1, stack);
+        float aspect = (float) output.width() / output.height();
+        float[] cameraState = captureCameraState(camera, aspect);
+        boolean resetHistory = previousCameraState == null ||
+                shouldResetHistory(cameraState, previousCameraState);
+        boolean cameraMoved = resetHistory ||
+                cameraStateDiffers(cameraState, previousCameraState);
 
-        barrier.get(0)
-                .sType$Default()
-                .srcAccessMask(
-                        initialized
-                                ? VK_ACCESS_SHADER_READ_BIT
-                                : 0
-                )
-                .dstAccessMask(VK_ACCESS_SHADER_WRITE_BIT)
-                .oldLayout(
-                        initialized
-                                ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                                : VK_IMAGE_LAYOUT_UNDEFINED
-                )
-                .newLayout(VK_IMAGE_LAYOUT_GENERAL)
-                .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                .image(output.image());
+        if (resetHistory) {
+            sampleSequence = 0;
+        }
 
-        barrier.get(0).subresourceRange()
-                .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
-                .baseMipLevel(0)
-                .levelCount(1)
-                .baseArrayLayer(0)
-                .layerCount(1);
+        int samplesPerFrame = cameraMoved ? MOVING_SAMPLES_PER_FRAME : 1;
+        int firstSample = sampleSequence + 1;
+
+        VkImageMemoryBarrier.Buffer barriers =
+                VkImageMemoryBarrier.calloc(2, stack);
+
+        for (int i = 0; i < 2; i++) {
+            boolean isOutput = i == 0;
+            RayTracingOutput target = isOutput ? output : history;
+            boolean initialized = outputInitialized[isOutput ? frame : 1 - frame];
+
+            barriers.get(i)
+                    .sType$Default()
+                    .srcAccessMask(
+                            initialized
+                                    ? VK_ACCESS_SHADER_READ_BIT |
+                                      VK_ACCESS_SHADER_WRITE_BIT
+                                    : 0
+                    )
+                    .dstAccessMask(
+                            isOutput
+                                    ? VK_ACCESS_SHADER_WRITE_BIT
+                                    : VK_ACCESS_SHADER_READ_BIT
+                    )
+                    .oldLayout(
+                            initialized
+                                    ? VK_IMAGE_LAYOUT_GENERAL
+                                    : VK_IMAGE_LAYOUT_UNDEFINED
+                    )
+                    .newLayout(VK_IMAGE_LAYOUT_GENERAL)
+                    .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .image(target.image());
+
+            barriers.get(i).subresourceRange()
+                    .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
+                    .baseMipLevel(0)
+                    .levelCount(1)
+                    .baseArrayLayer(0)
+                    .layerCount(1);
+        }
 
         vkCmdPipelineBarrier(
                 commandBuffer,
-                initialized
-                        ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
-                        : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                 VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
                 0,
                 null,
                 null,
-                barrier
+                barriers
         );
+
+        outputInitialized[frame] = true;
+        outputInitialized[1 - frame] = true;
 
         vkCmdBindPipeline(
                 commandBuffer,
@@ -519,7 +781,7 @@ public final class HardwareRayTracingPass implements AutoCloseable {
                 null
         );
 
-        ByteBuffer cameraData = stack.malloc(80);
+        ByteBuffer cameraData = stack.malloc(176);
 
         var position = camera.position();
         var front = camera.front();
@@ -538,20 +800,58 @@ public final class HardwareRayTracingPass implements AutoCloseable {
         cameraData.putFloat(up.x).putFloat(up.y)
                 .putFloat(up.z).putFloat(0.0f);
 
-        float aspect = (float) output.width() / output.height();
         float tanHalfFov = (float) Math.tan(Math.toRadians(70.0) * 0.5);
+        float pixelAngularSize = 2.0f * tanHalfFov / height;
 
         cameraData.putFloat(aspect)
                 .putFloat(tanHalfFov)
-                .putFloat(0.0f)
+                .putFloat(pixelAngularSize)
+                .putFloat(0.0f);
+
+        cameraData.putInt(firstSample)
+                .putInt(samplesPerFrame)
+                .putInt(resetHistory ? 1 : 0)
+                .putInt(cameraMoved ? 1 : 0);
+
+        float[] previousCamera = previousCameraState != null
+                ? previousCameraState
+                : cameraState;
+
+        cameraData.putFloat(previousCamera[0])
+                .putFloat(previousCamera[1])
+                .putFloat(previousCamera[2])
+                .putFloat(0.0f);
+
+        cameraData.putFloat(previousCamera[3])
+                .putFloat(previousCamera[4])
+                .putFloat(previousCamera[5])
+                .putFloat(0.0f);
+
+        cameraData.putFloat(previousCamera[6])
+                .putFloat(previousCamera[7])
+                .putFloat(previousCamera[8])
+                .putFloat(0.0f);
+
+        cameraData.putFloat(previousCamera[9])
+                .putFloat(previousCamera[10])
+                .putFloat(previousCamera[11])
+                .putFloat(0.0f);
+
+        cameraData.putFloat(previousCamera[12])
+                .putFloat(tanHalfFov)
+                .putFloat(pixelAngularSize)
                 .putFloat(0.0f);
 
         cameraData.flip();
 
+        sampleSequence += samplesPerFrame;
+        previousCameraState = cameraState;
+
         vkCmdPushConstants(
                 commandBuffer,
                 pipeline.pipelineLayout(),
-                VK_SHADER_STAGE_RAYGEN_BIT_KHR,
+                VK_SHADER_STAGE_RAYGEN_BIT_KHR |
+                        VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR,
                 0,
                 cameraData
         );
@@ -606,7 +906,7 @@ public final class HardwareRayTracingPass implements AutoCloseable {
                 .srcAccessMask(VK_ACCESS_SHADER_WRITE_BIT)
                 .dstAccessMask(VK_ACCESS_SHADER_READ_BIT)
                 .oldLayout(VK_IMAGE_LAYOUT_GENERAL)
-                .newLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                .newLayout(VK_IMAGE_LAYOUT_GENERAL)
                 .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
                 .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
                 .image(output.image());
@@ -661,6 +961,11 @@ public final class HardwareRayTracingPass implements AutoCloseable {
         if (lightBuffer != null) {
             lightBuffer.close();
             lightBuffer = null;
+        }
+
+        if (lightGridBuffer != null) {
+            lightGridBuffer.close();
+            lightGridBuffer = null;
         }
 
         if (albedoTextures != null) {

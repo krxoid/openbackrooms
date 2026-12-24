@@ -1,15 +1,32 @@
 #version 460
 #extension GL_EXT_ray_tracing : require
 
-layout(location = 0) rayPayloadInEXT vec3 hitColor;
+struct Payload {
+    vec4 throughputAndDepth;
+    vec4 radianceAndSeed;
+    vec4 nextOriginAndStop;
+    vec4 nextDirection;
+};
+
+layout(location = 0) rayPayloadInEXT Payload payload;
+
+vec3 environment(vec3 direction) {
+    float horizon = clamp(direction.y * 0.5 + 0.5, 0.0, 1.0);
+    return mix(
+        vec3(0.0020, 0.0025, 0.0035),
+        vec3(0.0045, 0.0055, 0.0080),
+        horizon
+    );
+}
 
 void main() {
     vec3 direction = normalize(gl_WorldRayDirectionEXT);
+    vec3 radiance = payload.throughputAndDepth.xyz
+                  * environment(direction);
 
-    float horizon = clamp(direction.y * 0.5 + 0.5, 0.0, 1.0);
-
-    vec3 bottomColor = vec3(0.035, 0.040, 0.050);
-    vec3 topColor = vec3(0.12, 0.16, 0.20);
-
-    hitColor = mix(bottomColor, topColor, horizon);
+    payload.radianceAndSeed = vec4(
+        radiance,
+        payload.radianceAndSeed.w
+    );
+    payload.nextOriginAndStop.w = 1.0;
 }
