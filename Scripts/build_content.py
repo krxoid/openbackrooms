@@ -5,9 +5,14 @@ Run through the editor commandlet:
   UnrealEditor-Cmd "<project>" -run=pythonscript \
       -Script="<project>/Scripts/build_content.py" -unattended -nullrhi
 
-Imports the Java project's final PBR PNGs, creates the two-sided PBR master
-material and its per-surface instances, creates the unlit emissive panel
+The maps are imported from SourceArt/Textures: original, procedurally authored
+Kane Pixels-style Backrooms PBR PNGs (yellowed trailing-leaf wallpaper, damp
+loop-pile carpet, aged acoustic drop-ceiling tiles). Creates the two-sided PBR
+master material and its per-surface instances, creates the unlit emissive panel
 material, and creates a blank startup map at /Game/Maps/Backrooms.
+
+Regenerate the source PNGs first if needed:
+  python3 Scripts/generate_textures.py
 """
 
 import os
@@ -17,14 +22,7 @@ import unreal
 
 
 PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-JAVA_TEXTURES = os.path.abspath(os.path.join(
-    PROJECT_DIR, "..", "..", "IdeaProjects", "openbackrooms",
-    "app", "src", "main", "resources", "textures"))
-
-# Fallback search in case the workspace layout differs from the expected one.
-if not os.path.isdir(JAVA_TEXTURES):
-    JAVA_TEXTURES = os.path.join(os.path.expanduser("~"), "IdeaProjects", "openbackrooms",
-                                 "app", "src", "main", "resources", "textures")
+SOURCE_TEXTURES = os.path.join(PROJECT_DIR, "SourceArt", "Textures")
 
 TEXTURE_ROOT = "/Game/Textures"
 MATERIAL_ROOT = "/Game/Materials"
@@ -85,7 +83,7 @@ def import_texture(source_file, destination_path, asset_name, compression, srgb)
 def import_all_textures():
     textures = {}
     for key, display, folder in SURFACES:
-        source_dir = os.path.join(JAVA_TEXTURES, folder)
+        source_dir = os.path.join(SOURCE_TEXTURES, folder)
         destination = "%s/%s" % (TEXTURE_ROOT, display)
 
         albedo_src = os.path.join(source_dir, "albedo_final.png")
@@ -264,9 +262,9 @@ def create_startup_map():
 
 def main():
     log("Project dir: " + PROJECT_DIR)
-    log("Java textures: " + JAVA_TEXTURES)
-    if not os.path.isdir(JAVA_TEXTURES):
-        raise RuntimeError("Texture source directory not found: " + JAVA_TEXTURES)
+    log("Source textures: " + SOURCE_TEXTURES)
+    if not os.path.isdir(SOURCE_TEXTURES):
+        raise RuntimeError("Texture source directory not found: " + SOURCE_TEXTURES)
 
     textures = import_all_textures()
     master = create_master_material(textures)

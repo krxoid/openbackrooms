@@ -43,7 +43,8 @@ OpenBackrooms recreates the liminal, uncanny atmosphere of Kane Pixels' Backroom
 - Corner ownership rules prevent perpendicular impossible walls from intersecting or leaking.
 
 ### Lighting and Materials
-- Two-sided PBR materials for wallpaper, carpet, and ceiling, using albedo, normal, and roughness textures.
+- Two-sided PBR materials for wallpaper, carpet, and ceiling, using original procedurally generated albedo, normal, and roughness textures.
+- Kane Pixels-inspired surfaces: yellowed Victorian trailing-leaf wallpaper, damp loop-pile carpet, and aged 0.5 m acoustic drop-ceiling tiles with T-bar grid.
 - World-space texturing with continuous UVs across chunk boundaries.
 - Full ceiling substrate beneath every fluorescent panel, eliminating gaps around fixtures.
 - 42 cm emissive fluorescent panels on a global 2 m grid.
@@ -97,7 +98,13 @@ export PROJECT_DIR=/path/to/openbackrooms
 
 ### 3. Generate content assets (optional)
 
-Pre-generated textures, materials, and the startup map are stored under `Content/`. To rebuild them:
+Pre-generated textures, materials, and the startup map are stored under `Content/`. The original PBR source textures live under `SourceArt/Textures/` and can be regenerated procedurally:
+
+```bash
+python3 "$PROJECT_DIR/Scripts/generate_textures.py"
+```
+
+This writes seamless 2048×2048 albedo, normal, and roughness PNG sets for wallpaper, carpet, ceiling, and the default fallback surface. To rebuild the Unreal assets from those sources:
 
 ```bash
 "$UE_ROOT/Engine/Binaries/Linux/UnrealEditor-Cmd" \
@@ -113,7 +120,7 @@ Pre-generated textures, materials, and the startup map are stored under `Content
 - `/Game/Materials` — two-sided PBR material instances and emissive panel material
 - `/Game/Maps/Backrooms` — startup map
 
-If you are regenerating from the original Java prototype, configure the `JAVA_TEXTURES` path near the top of the script to point to its source texture directory.
+The procedural generator requires Python 3 with `numpy`, `Pillow`, and `pycairo`.
 
 ### 4. Build the C++ module
 
@@ -192,9 +199,12 @@ openbackrooms/
 │   ├── DefaultEngine.ini
 │   ├── DefaultGame.ini
 │   └── DefaultInput.ini
-├── Content/                       # Generated textures, materials, and map
+├── Content/                       # Imported Unreal textures, materials, and map
 ├── Scripts/
-│   └── build_content.py           # Asset and map generator
+│   ├── build_content.py           # Unreal asset and map importer
+│   └── generate_textures.py       # Original procedural PBR texture generator
+├── SourceArt/
+│   └── Textures/                  # Generated PBR source PNGs
 ├── Source/
 │   ├── OpenBackrooms.Target.cs
 │   ├── OpenBackrooms/
